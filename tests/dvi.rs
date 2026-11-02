@@ -1,0 +1,647 @@
+//! DVI: what the writer puts in the file.
+//!
+//! Test names follow the obligations in spec/dvi.allium.  The tests read the
+//! bytes back through a small decoder rather than comparing hex, so that a
+//! failure names the opcode that was wrong.
+
+use prelum_box::{Dimensions, Glue, HList, Node, Target, VList, MAX_DIMEN, NULL_DIMEN};
+use prelum_dvi::{write, FontDef, FontTable};
+
+/// The fonts the tests use: cmr10 as id 0 and cmtt10 as id 1.
+struct Fonts;
+
+impl FontTable for Fonts {
+    fn def(&self, font: u16) -> Option<FontDef> {
+        let name: &[u8] = match font {
+            0 => b"cmr10",
+            1 => b"cmtt10",
+            _ => return None,
+        };
+        Some(FontDef {
+            name: name.to_vec(),
+            area: Vec::new(),
+            checksum: 0x4bf1_6079,
+            scale: 655_360,
+            design: 655_360,
+        })
+    }
+}
+
+/// The ten counters every bop records.
+const COUNTS: [i32; 10] = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+fn job(pages: Vec<VList>) -> Vec<u8> {
+    write(&pages, &Fonts, b"prelum test", &COUNTS)
+}
+
+fn hbox(list: Vec<Node>, dims: Dimensions) -> Node {
+    Node::HList(HList {
+        list,
+        dims,
+        shift: 0,
+        setting: Default::default(),
+    })
+}
+
+fn natural_hbox(list: Vec<Node>) -> Node {
+    let dims = HList::natural(&list);
+    hbox(list, dims)
+}
+
+fn page(list: Vec<Node>) -> VList {
+    VList::packed(list, Target::Natural, MAX_DIMEN)
+}
+
+fn glyph(font: u16, ch: u32, width: prelum_box::Scaled) -> Node {
+    Node::glyph(font, ch, Dimensions::new(width, 0, 0))
+}
+
+// ---------------------------------------------------------------- decoding
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Pre {
+        id: u8,
+        comment: String,
+    },
+    Bop {
+        counts: [i32; 10],
+        previous: i32,
+    },
+    Eop,
+    Set {
+        ch: u32,
+        wide: bool,
+    },
+    SetRule {
+        height: i32,
+        width: i32,
+    },
+    Push,
+    Pop,
+    Right {
+        by: i32,
+        bytes: usize,
+    },
+    Down {
+        by: i32,
+        bytes: usize,
+    },
+    FntNum(u8),
+    FntDef {
+        id: u8,
+        name: String,
+    },
+    Post {
+        last_bop: i32,
+        max_v: i32,
+        max_h: i32,
+        depth: i32,
+        pages: i32,
+    },
+    PostPost {
+        post: i32,
+    },
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes, at: 0 }
+    }
+
+    fn byte(&mut self) -> u8 {
+        let byte = self.bytes[self.at];
+        self.at += 1;
+        byte
+    }
+
+    fn unsigned(&mut self, width: usize) -> i32 {
+        let mut value: i64 = 0;
+        for _ in 0..width {
+            value = (value << 8) | i64::from(self.byte());
+        }
+        i32::try_from(value).expect("a DVI quantity fits in 32 bits")
+    }
+
+    fn signed(&mut self, width: usize) -> i32 {
+        let mut value: i64 = 0;
+        for _ in 0..width {
+            value = (value << 8) | i64::from(self.byte());
+        }
+        let shift = 64 - 8 * i32::try_from(width).expect("a width");
+        ((value << shift) >> shift) as i32
+    }
+
+    fn string(&mut self, length: usize) -> String {
+        let bytes = &self.bytes[self.at..self.at + length];
+        self.at += length;
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn op(&mut self) -> Option<(usize, Op)> {
+        if self.at >= self.bytes.len() {
+            return None;
+        }
+        let at = self.at;
+        let code = self.byte();
+        let op = match code {
+            0..=127 => Op::Set {
+                ch: u32::from(code),
+                wide: false,
+            },
+            128..=131 => {
+                let width = usize::from(code - 127);
+                Op::Set {
+                    ch: u32::try_from(self.unsigned(width)).expect("a character"),
+                    wide: true,
+                }
+            }
+            132 => Op::SetRule {
+                height: self.signed(4),
+                width: self.signed(4),
+            },
+            137 => return self.op(),
+            139 => {
+                let mut counts = [0; 10];
+                for count in &mut counts {
+                    *count = self.signed(4);
+                }
+                Op::Bop {
+                    counts,
+                    previous: self.signed(4),
+                }
+            }
+            140 => Op::Eop,
+            141 => Op::Push,
+            142 => Op::Pop,
+            143..=146 => {
+                let width = usize::from(code - 142);
+                Op::Right {
+                    by: self.signed(width),
+                    bytes: width,
+                }
+            }
+            157..=160 => {
+                let width = usize::from(code - 156);
+                Op::Down {
+                    by: self.signed(width),
+                    bytes: width,
+                }
+            }
+            171..=234 => Op::FntNum(code - 171),
+            243..=246 => {
+                let width = usize::from(code - 242);
+                let id = u8::try_from(self.unsigned(width)).expect("a font number");
+                let _checksum = self.signed(4);
+                let _scale = self.signed(4);
+                let _design = self.signed(4);
+                let area = usize::from(self.byte());
+                let name = usize::from(self.byte());
+                let _area = self.string(area);
+                Op::FntDef {
+                    id,
+                    name: self.string(name),
+                }
+            }
+            247 => {
+                let id = self.byte();
+                let _num = self.signed(4);
+                let _den = self.signed(4);
+                let _mag = self.signed(4);
+                let length = usize::from(self.byte());
+                Op::Pre {
+                    id,
+                    comment: self.string(length),
+                }
+            }
+            248 => {
+                let last_bop = self.signed(4);
+                let _num = self.signed(4);
+                let _den = self.signed(4);
+                let _mag = self.signed(4);
+                Op::Post {
+                    last_bop,
+                    max_v: self.signed(4),
+                    max_h: self.signed(4),
+                    depth: self.signed(2),
+                    pages: self.signed(2),
+                }
+            }
+            249 => Op::PostPost {
+                post: self.signed(4),
+            },
+            other => panic!("unknown opcode {other} at byte {at}"),
+        };
+        Some((at, op))
+    }
+}
+
+/// Every opcode of the file, with the byte it started at.
+fn ops(bytes: &[u8]) -> Vec<(usize, Op)> {
+    let mut reader = Reader::new(bytes);
+    let mut out = Vec::new();
+    while let Some(op) = reader.op() {
+        let done = matches!(op.1, Op::PostPost { .. });
+        out.push(op);
+        // The signature bytes after post_post are not opcodes.
+        if done {
+            break;
+        }
+    }
+    out
+}
+
+/// The opcodes without their offsets.
+fn codes(bytes: &[u8]) -> Vec<Op> {
+    ops(bytes).into_iter().map(|(_, op)| op).collect()
+}
+
+/// The opcodes with the offsets that depend on the file's length blanked,
+/// so that a test can compare a whole file's shape.
+fn shape(bytes: &[u8]) -> Vec<Op> {
+    codes(bytes)
+        .into_iter()
+        .map(|op| match op {
+            Op::Post {
+                max_v,
+                max_h,
+                depth,
+                pages,
+                ..
+            } => Op::Post {
+                last_bop: 0,
+                max_v,
+                max_h,
+                depth,
+                pages,
+            },
+            Op::PostPost { .. } => Op::PostPost { post: 0 },
+            other => other,
+        })
+        .collect()
+}
+
+fn rights(bytes: &[u8]) -> Vec<(i32, usize)> {
+    codes(bytes)
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Right { by, bytes } => Some((by, bytes)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn downs(bytes: &[u8]) -> Vec<i32> {
+    codes(bytes)
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Down { by, .. } => Some(by),
+            _ => None,
+        })
+        .collect()
+}
+
+fn definitions(bytes: &[u8]) -> Vec<(usize, String)> {
+    ops(bytes)
+        .into_iter()
+        .filter_map(|(at, op)| match op {
+            Op::FntDef { name, .. } => Some((at, name)),
+            _ => None,
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ rules
+
+#[test]
+fn rule_success_the_preamble_records_the_units() {
+    let bytes = job(Vec::new());
+    assert_eq!(bytes[0], 247, "the file starts with pre");
+    assert_eq!(bytes[1], 2, "the format id");
+    let number =
+        |at: usize| i32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    assert_eq!(number(2), 25_400_000, "the unit fraction's numerator");
+    assert_eq!(number(6), 473_628_672, "the denominator");
+    assert_eq!(number(10), 1000, "the magnification");
+    assert_eq!(bytes[14], 11, "the comment's length");
+    assert_eq!(&bytes[15..26], b"prelum test");
+    assert_eq!(
+        codes(&bytes)[0],
+        Op::Pre {
+            id: 2,
+            comment: "prelum test".to_string()
+        }
+    );
+}
+
+#[test]
+fn rule_success_a_page_starts_with_a_bop() {
+    let bytes = job(vec![page(Vec::new())]);
+    let codes = codes(&bytes);
+    assert_eq!(
+        codes[1],
+        Op::Bop {
+            counts: COUNTS,
+            previous: -1,
+        },
+        "the first page points at no earlier page"
+    );
+    assert_eq!(codes[2], Op::Eop);
+}
+
+#[test]
+fn rule_success_a_character_is_set_where_the_cursor_is() {
+    let bytes = job(vec![page(vec![natural_hbox(vec![glyph(
+        0,
+        u32::from(b'A'),
+        100,
+    )])])]);
+    assert_eq!(
+        shape(&bytes),
+        vec![
+            Op::Pre {
+                id: 2,
+                comment: "prelum test".to_string()
+            },
+            Op::Bop {
+                counts: COUNTS,
+                previous: -1,
+            },
+            Op::FntDef {
+                id: 0,
+                name: "cmr10".to_string()
+            },
+            Op::Push,
+            Op::FntNum(0),
+            Op::Set {
+                ch: 65,
+                wide: false
+            },
+            Op::Pop,
+            Op::Eop,
+            Op::Post {
+                last_bop: 0,
+                max_v: 0,
+                max_h: 100,
+                depth: 1,
+                pages: 1,
+            },
+            Op::FntDef {
+                id: 0,
+                name: "cmr10".to_string()
+            },
+            Op::PostPost { post: 0 },
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_code_above_127_is_a_set1() {
+    let bytes = job(vec![page(vec![natural_hbox(vec![glyph(0, 200, 100)])])]);
+    assert!(
+        codes(&bytes).contains(&Op::Set {
+            ch: 200,
+            wide: true
+        }),
+        "a code above 127 needs set1"
+    );
+    assert!(
+        bytes.windows(2).any(|pair| pair == [128, 200]),
+        "set1 takes one byte"
+    );
+}
+
+#[test]
+fn rule_success_a_kern_and_a_glue_advance_the_cursor() {
+    let kern = natural_hbox(vec![glyph(0, 65, 100), Node::kern(1000), glyph(0, 66, 100)]);
+    assert_eq!(rights(&job(vec![page(vec![kern])])), vec![(1000, 2)]);
+
+    let glue = natural_hbox(vec![
+        glyph(0, 65, 100),
+        Node::glue(Glue::new(1000, 0, 0)),
+        glyph(0, 66, 100),
+    ]);
+    assert_eq!(rights(&job(vec![page(vec![glue])])), vec![(1000, 2)]);
+}
+
+#[test]
+fn rule_success_a_movement_is_relative() {
+    // Two rules one above the other: the second moves down by one rule, not
+    // by two, because the cursor is already at the bottom of the first.
+    let first = Node::rule(100, 10, 0);
+    let second = Node::rule(100, 10, 0);
+    let bytes = job(vec![page(vec![first, second])]);
+    assert_eq!(downs(&bytes), vec![10, 10]);
+}
+
+#[test]
+fn rule_success_the_movement_is_as_narrow_as_it_fits() {
+    let list = vec![
+        glyph(0, 65, 0),
+        Node::kern(10),
+        glyph(0, 66, 0),
+        Node::kern(1000),
+        glyph(0, 67, 0),
+        Node::kern(100_000),
+        glyph(0, 68, 0),
+        Node::kern(20_000_000),
+        glyph(0, 69, 0),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    assert_eq!(
+        rights(&bytes),
+        vec![(10, 1), (1000, 2), (100_000, 3), (20_000_000, 4)]
+    );
+}
+
+#[test]
+fn rule_success_a_pop_restores_the_reference_point() {
+    // The inner box moves the cursor down and back; the outer pop has to put
+    // it back on the baseline, so the rule that follows moves by ten.
+    let inner = Node::VList(VList::packed(
+        vec![glyph(0, 65, 100)],
+        Target::Natural,
+        MAX_DIMEN,
+    ));
+    let outer = hbox(vec![inner], Dimensions::new(100, 10, 0));
+    let rule = Node::rule(100, 10, 0);
+    let bytes = job(vec![page(vec![outer, rule])]);
+    let codes = codes(&bytes);
+    let last_pop = codes
+        .iter()
+        .rposition(|op| *op == Op::Pop)
+        .expect("the boxes are popped");
+    assert_eq!(
+        codes[last_pop + 1],
+        Op::Down { by: 10, bytes: 1 },
+        "the cursor is back on the page's first baseline"
+    );
+}
+
+#[test]
+fn rule_success_the_postamble_records_the_depth() {
+    let one = job(vec![page(vec![natural_hbox(vec![glyph(0, 65, 100)])])]);
+    let depth = |bytes: &[u8]| match codes(bytes)
+        .into_iter()
+        .find(|op| matches!(op, Op::Post { .. }))
+    {
+        Some(Op::Post { depth, .. }) => depth,
+        _ => panic!("a postamble"),
+    };
+    assert_eq!(depth(&one), 1);
+
+    let inner = natural_hbox(vec![glyph(0, 65, 100)]);
+    let nested = job(vec![page(vec![natural_hbox(vec![inner])])]);
+    assert_eq!(depth(&nested), 2);
+}
+
+#[test]
+fn rule_success_a_rule_is_a_set_rule() {
+    let rule = Node::rule(NULL_DIMEN, NULL_DIMEN, NULL_DIMEN);
+    let box_dims = Dimensions::new(1000, 100, 20);
+    let bytes = job(vec![page(vec![hbox(vec![rule], box_dims)])]);
+    assert!(
+        codes(&bytes).contains(&Op::SetRule {
+            height: 120,
+            width: 1000
+        }),
+        "the rule is the size of its box"
+    );
+}
+
+#[test]
+fn rule_success_an_empty_rule_is_not_drawn() {
+    let nothing = job(vec![page(vec![hbox(
+        vec![Node::rule(0, 100, 0)],
+        Dimensions::new(1000, 100, 20),
+    )])]);
+    assert!(
+        !codes(&nothing)
+            .iter()
+            .any(|op| matches!(op, Op::SetRule { .. })),
+        "a rule with no width draws nothing"
+    );
+}
+
+#[test]
+fn rule_success_the_font_is_defined_once() {
+    let list = vec![glyph(0, 65, 100), glyph(0, 66, 100)];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let defined = definitions(&bytes);
+    assert_eq!(
+        defined.len(),
+        2,
+        "once in the page and once in the postamble"
+    );
+    assert_eq!(defined[0].1, "cmr10");
+    assert_eq!(defined[1].1, "cmr10");
+}
+
+#[test]
+fn rule_success_a_font_is_defined_before_it_is_selected() {
+    let list = vec![glyph(1, 65, 100), glyph(0, 66, 100)];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let codes = codes(&bytes);
+    let define = codes
+        .iter()
+        .position(|op| matches!(op, Op::FntDef { id: 0, .. }))
+        .expect("a definition");
+    let select = codes
+        .iter()
+        .position(|op| *op == Op::FntNum(0))
+        .expect("a selection");
+    assert!(define < select, "the definition comes before the selection");
+    let first = codes
+        .iter()
+        .position(|op| matches!(op, Op::FntDef { .. }))
+        .expect("a definition");
+    assert_eq!(
+        codes[first],
+        Op::FntDef {
+            id: 0,
+            name: "cmtt10".to_string()
+        },
+        "fonts are numbered in order of first use"
+    );
+}
+
+#[test]
+fn rule_success_the_postamble_names_the_last_page() {
+    let bytes = job(vec![page(Vec::new()), page(Vec::new())]);
+    let ops = ops(&bytes);
+    let last_bop = ops
+        .iter()
+        .rev()
+        .find(|(_, op)| matches!(op, Op::Bop { .. }))
+        .map(|(at, _)| *at)
+        .expect("a bop");
+    let (post_at, post) = ops
+        .iter()
+        .find(|(_, op)| matches!(op, Op::Post { .. }))
+        .expect("a postamble");
+    match post {
+        Op::Post {
+            last_bop: at,
+            pages,
+            ..
+        } => {
+            assert_eq!(*at, i32::try_from(last_bop).expect("an offset"));
+            assert_eq!(*pages, 2);
+        }
+        _ => unreachable!(),
+    }
+    let post_post = ops
+        .iter()
+        .find(|(_, op)| matches!(op, Op::PostPost { .. }))
+        .expect("a post_post");
+    match post_post.1 {
+        Op::PostPost { post: at } => {
+            assert_eq!(at, i32::try_from(*post_at).expect("an offset"));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn rule_success_the_postamble_lists_the_fonts() {
+    let list = vec![glyph(0, 65, 100), glyph(1, 66, 100)];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let ops = ops(&bytes);
+    let post = ops
+        .iter()
+        .position(|(_, op)| matches!(op, Op::Post { .. }))
+        .expect("a postamble");
+    let names: Vec<String> = ops[post..]
+        .iter()
+        .filter_map(|(_, op)| match op {
+            Op::FntDef { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["cmr10".to_string(), "cmtt10".to_string()]);
+}
+
+#[test]
+fn rule_success_the_file_ends_with_the_signature() {
+    let bytes = job(vec![page(Vec::new())]);
+    assert_eq!(&bytes[bytes.len() - 4..], &[223, 223, 223, 223]);
+    for pages in [0, 1, 3] {
+        let bytes = job((0..pages).map(|_| page(Vec::new())).collect());
+        assert_eq!(bytes.len() % 4, 0, "a DVI file is a multiple of four bytes");
+    }
+}
+
+#[test]
+fn rule_success_a_discretionary_is_dropped() {
+    let disc = Node::disc(Vec::new(), Vec::new(), vec![glyph(0, 45, 100)]);
+    let bytes = job(vec![page(vec![natural_hbox(vec![disc])])]);
+    assert!(
+        !codes(&bytes).iter().any(|op| matches!(op, Op::Set { .. })),
+        "a discretionary that survives to shipout prints nothing"
+    );
+}
