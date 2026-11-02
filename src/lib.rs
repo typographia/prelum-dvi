@@ -1,4 +1,4 @@
-//! M1: the DVI writer.
+//! M1: the DVI writer and reader.
 //!
 //! DVI is a 1979 encoding of "set this 8-bit character, move, draw a rule"
 //! (docs/01-architecture.md).  It serialises the page's box list, not the
@@ -7,15 +7,23 @@
 //! What is here: the preamble, one bop per page, the nodes of each page's
 //! list, the postamble, and the font definitions — once where a page first
 //! uses a font, and again in the postamble, where a reader that only scans
-//! the tail looks for them.  What is not:
-//! the movement stacks that let TeX reuse a previous \down/\right with
-//! y0/z0/w0/x0 (tex.web:12075), so the same page is a few bytes longer than
-//! pdftex's.  Colour, images and links have no DVI form and are dropped.
+//! the tail looks for them.  The reader goes the other way, back to the items
+//! a page sets and the places they land at, so that two files can be compared
+//! page by page and item by item.
+//!
+//! What is not, in the writer: the movement stacks that let TeX reuse a
+//! previous \down/\right with y0/z0/w0/x0 (tex.web:12075), so the same page
+//! is a few bytes longer than pdftex's.  Colour, images and links have no DVI
+//! form and are dropped.
+
+pub mod read;
+
+pub use read::{first_divergence, read, Divergence, Document, Item, Metrics, Page, ReadError};
 
 use prelum_box::{is_running, Dimensions, GlueSetting, Node, Scaled, VList};
 
 /// A font as the DVI file records it (fnt_def, tex.web:11980).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontDef {
     /// The file name, such as `cmr10`.
     pub name: Vec<u8>,
