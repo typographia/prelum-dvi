@@ -220,16 +220,17 @@ impl<'a> Writer<'a> {
             match node {
                 Node::HList(b) => {
                     let baseline = y.saturating_add(b.dims.height);
-                    self.move_to(x, baseline);
+                    // A positive shift moves the box down (tex.web:21035).
+                    self.move_to(x.saturating_add(b.shift), baseline);
                     self.push();
                     self.hlist(&b.list, x, baseline, b.setting, b.dims);
                     self.pop();
                     y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
                 }
                 Node::VList(b) => {
-                    self.move_to(x, y);
+                    self.move_to(x.saturating_add(b.shift), y);
                     self.push();
-                    self.vlist(&b.list, x, y, b.setting, b.dims);
+                    self.vlist(&b.list, x.saturating_add(b.shift), y, b.setting, b.dims);
                     self.pop();
                     y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
                 }
@@ -278,7 +279,7 @@ impl<'a> Writer<'a> {
                     x = x.saturating_add(l.dims.width);
                 }
                 Node::HList(b) => {
-                    let base = baseline.saturating_sub(b.shift);
+                    let base = baseline.saturating_add(b.shift);
                     self.move_to(x, base);
                     self.push();
                     self.hlist(&b.list, x, base, b.setting, b.dims);
@@ -287,7 +288,7 @@ impl<'a> Writer<'a> {
                 }
                 Node::VList(b) => {
                     let top = baseline
-                        .saturating_sub(b.shift)
+                        .saturating_add(b.shift)
                         .saturating_sub(b.dims.height);
                     self.move_to(x, top);
                     self.push();
