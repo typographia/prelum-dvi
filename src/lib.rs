@@ -20,7 +20,7 @@ pub mod read;
 
 pub use read::{first_divergence, read, Divergence, Document, Item, Metrics, Page, ReadError};
 
-use prelum_box::{is_running, Dimensions, GlueSetting, Node, Scaled, VList};
+use prelum_box::{is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
 
 /// A font as the DVI file records it (fnt_def, tex.web:11980).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +248,11 @@ impl<'a> Writer<'a> {
                     y = y.saturating_add(height);
                 }
                 Node::Glue(g) => y = y.saturating_add(setting.width(*g)),
+                Node::Leaders(l) => {
+                    let height = setting.width(l.glue);
+                    self.leader_copies(l, x, y, height, false);
+                    y = y.saturating_add(height);
+                }
                 Node::Kern(w) => y = y.saturating_add(*w),
                 Node::Penalty(_)
                 | Node::Glyph(_)
@@ -316,9 +321,98 @@ impl<'a> Writer<'a> {
                     x = x.saturating_add(rule.width);
                 }
                 Node::Glue(g) => x = x.saturating_add(setting.width(*g)),
+                Node::Leaders(l) => {
+                    let width = setting.width(l.glue);
+                    self.leader_copies(l, x, baseline, width, true);
+                    x = x.saturating_add(width);
+                }
                 Node::Kern(w) => x = x.saturating_add(*w),
                 Node::Penalty(_) | Node::Discretionary(_) | Node::Ins(_) => {}
             }
+        }
+    }
+
+    // ----------------------------------------------------------- leaders
+
+    /// Draw the copies a leader stands for (tex.web:22070).  The glue has
+    /// already been stretched by the packer, so its final width says how
+    /// much room the copies have; the kind says where the leftover goes.
+    fn leader_copies(&mut self, l: &Leaders, x: Scaled, y: Scaled, room: Scaled, horizontal: bool) {
+        let step = if horizontal {
+            l.leader.dims().width
+        } else {
+            let d = l.leader.dims();
+            d.height.saturating_add(d.depth)
+        };
+        // A pattern with no size would repeat forever, and TeX draws nothing
+        // for it (tex.web:22080).
+        if step <= 0 || room <= 0 {
+            return;
+        }
+        let count = (room / step).max(0);
+        if count == 0 {
+            return;
+        }
+        let leftover = room.saturating_sub(count.saturating_mul(step));
+        let (first, spacing) = match l.kind {
+            LeaderKind::Normal => (0, step),
+            LeaderKind::Centered => (leftover / 2, step),
+            // The copies keep their size and the leftover is spread between
+            // them, so the last one ends where the glue does.
+            LeaderKind::Expanded => {
+                if count == 1 {
+                    (0, step)
+                } else {
+                    (0, step.saturating_add(leftover / (count - 1)))
+                }
+            }
+        };
+        for i in 0..count {
+            let at = first.saturating_add(spacing.saturating_mul(i));
+            self.leader_copy(&l.leader, x, y, at, horizontal);
+        }
+    }
+
+    /// One copy of the pattern, placed |at| from the start of the glue.
+    fn leader_copy(&mut self, leader: &Node, x: Scaled, y: Scaled, at: Scaled, horizontal: bool) {
+        match leader {
+            Node::HList(b) => {
+                let base = if horizontal {
+                    y.saturating_add(b.shift)
+                } else {
+                    y
+                };
+                let left = if horizontal { x.saturating_add(at) } else { x };
+                self.move_to(left, base);
+                self.push();
+                self.hlist(&b.list, left, base, b.setting, b.dims);
+                self.pop();
+            }
+            Node::VList(b) => {
+                let left = if horizontal { x.saturating_add(at) } else { x };
+                let top = if horizontal { y } else { y.saturating_add(at) };
+                self.move_to(left, top);
+                self.push();
+                self.vlist(&b.list, left, top, b.setting, b.dims);
+                self.pop();
+            }
+            Node::Rule(r) => {
+                let rule = resolve_rule(r.dims, Dimensions::ZERO);
+                let height = rule.height.saturating_add(rule.depth);
+                if height > 0 && rule.width > 0 {
+                    let left = if horizontal { x.saturating_add(at) } else { x };
+                    let top = if horizontal {
+                        y.saturating_sub(rule.height)
+                    } else {
+                        y.saturating_add(at)
+                    };
+                    self.move_to(left, top);
+                    self.byte(SET_RULE);
+                    self.four(height);
+                    self.four(rule.width);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -467,6 +561,8 @@ fn collect_fonts(list: &[Node], out: &mut Vec<u16>) {
                 collect_fonts(&d.post, out);
                 collect_fonts(&d.replace, out);
             }
+            // The copies draw with whatever the pattern draws with.
+            Node::Leaders(l) => collect_fonts(std::slice::from_ref(&l.leader), out),
             Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) | Node::Rule(_) | Node::Ins(_) => {}
         }
     }

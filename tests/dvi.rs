@@ -4,7 +4,7 @@
 //! bytes back through a small decoder rather than comparing hex, so that a
 //! failure names the opcode that was wrong.
 
-use prelum_box::{Dimensions, Glue, HList, Node, Target, VList, MAX_DIMEN, NULL_DIMEN};
+use prelum_box::{Dimensions, Glue, HList, LeaderKind, Node, Target, VList, MAX_DIMEN, NULL_DIMEN};
 use prelum_dvi::{write, FontDef, FontTable};
 
 /// The fonts the tests use: cmr10 as id 0 and cmtt10 as id 1.
@@ -525,6 +525,67 @@ fn rule_success_an_empty_rule_is_not_drawn() {
             .iter()
             .any(|op| matches!(op, Op::SetRule { .. })),
         "a rule with no width draws nothing"
+    );
+}
+
+// ---------------------------------------------------------------- leaders
+
+/// The right movements a list makes, in order.
+fn right_steps(ops: &[Op]) -> Vec<i32> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Right { by, .. } => Some(*by),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One leader node in a page of its own, with a rule of `width` filling
+/// `room`.
+fn leader_page(kind: LeaderKind, width: i32, room: i32) -> Vec<u8> {
+    let pattern = Node::rule(width, 100, 0);
+    let leaders = Node::leaders(kind, Glue::new(room, 0, 0), pattern);
+    job(vec![page(vec![natural_hbox(vec![leaders])])])
+}
+
+#[test]
+fn rule_success_a_leaders_start_at_the_start() {
+    // 10pt of room, a 3pt rule: three copies at 0, 3pt and 6pt, and the
+    // 1pt that does not fit stays at the end.
+    let ops = codes(&leader_page(LeaderKind::Normal, 3 * 65_536, 10 * 65_536));
+    let drawn = ops
+        .iter()
+        .filter(|op| matches!(op, Op::SetRule { .. }))
+        .count();
+    assert_eq!(drawn, 3, "three whole copies fit");
+    assert_eq!(right_steps(&ops), vec![3 * 65_536, 3 * 65_536]);
+}
+
+#[test]
+fn rule_success_a_cleaders_splits_the_leftover() {
+    // The same 1pt is split between the two ends, so the first copy starts
+    // half a point in.
+    let ops = codes(&leader_page(LeaderKind::Centered, 3 * 65_536, 10 * 65_536));
+    assert_eq!(right_steps(&ops), vec![32_768, 3 * 65_536, 3 * 65_536]);
+}
+
+#[test]
+fn rule_success_an_xleaders_spreads_the_leftover() {
+    // Three copies over 10pt: the 1pt that does not fit becomes half a point
+    // between each pair, so the last copy ends where the glue does.
+    let ops = codes(&leader_page(LeaderKind::Expanded, 3 * 65_536, 10 * 65_536));
+    assert_eq!(
+        right_steps(&ops),
+        vec![3 * 65_536 + 32_768, 3 * 65_536 + 32_768]
+    );
+}
+
+#[test]
+fn rule_success_a_pattern_with_no_size_draws_nothing() {
+    let ops = codes(&leader_page(LeaderKind::Normal, 0, 10 * 65_536));
+    assert!(
+        !ops.iter().any(|op| matches!(op, Op::SetRule { .. })),
+        "a pattern with no width would repeat forever"
     );
 }
 
