@@ -249,7 +249,13 @@ impl<'a> Writer<'a> {
                 }
                 Node::Glue(g) => y = y.saturating_add(setting.width(*g)),
                 Node::Kern(w) => y = y.saturating_add(*w),
-                Node::Penalty(_) | Node::Glyph(_) | Node::Ligature(_) | Node::Discretionary(_) => {}
+                Node::Penalty(_)
+                | Node::Glyph(_)
+                | Node::Ligature(_)
+                | Node::Discretionary(_)
+                // An insertion draws nothing where it sits; its material is
+                // in \box<n> when the page fires (tex.web:19766).
+                | Node::Ins(_) => {}
             }
         }
     }
@@ -311,7 +317,7 @@ impl<'a> Writer<'a> {
                 }
                 Node::Glue(g) => x = x.saturating_add(setting.width(*g)),
                 Node::Kern(w) => x = x.saturating_add(*w),
-                Node::Penalty(_) | Node::Discretionary(_) => {}
+                Node::Penalty(_) | Node::Discretionary(_) | Node::Ins(_) => {}
             }
         }
     }
@@ -461,7 +467,7 @@ fn collect_fonts(list: &[Node], out: &mut Vec<u16>) {
                 collect_fonts(&d.post, out);
                 collect_fonts(&d.replace, out);
             }
-            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) | Node::Rule(_) => {}
+            Node::Glue(_) | Node::Kern(_) | Node::Penalty(_) | Node::Rule(_) | Node::Ins(_) => {}
         }
     }
 }
