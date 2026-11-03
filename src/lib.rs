@@ -54,6 +54,7 @@ const SET1: u8 = 128;
 const EOP: u8 = 140;
 const BOP: u8 = 139;
 const SET_RULE: u8 = 132;
+const XXX1: u8 = 239;
 const PUSH: u8 = 141;
 const POP: u8 = 142;
 const RIGHT1: u8 = 143;
@@ -248,6 +249,7 @@ impl<'a> Writer<'a> {
                     y = y.saturating_add(height);
                 }
                 Node::Glue(g) => y = y.saturating_add(setting.width(*g)),
+                Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
                     let height = setting.width(l.glue);
                     self.leader_copies(l, x, y, height, false);
@@ -321,6 +323,7 @@ impl<'a> Writer<'a> {
                     x = x.saturating_add(rule.width);
                 }
                 Node::Glue(g) => x = x.saturating_add(setting.width(*g)),
+                Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
                     let width = setting.width(l.glue);
                     self.leader_copies(l, x, baseline, width, true);
@@ -450,6 +453,29 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// A whatsit: an `xxx` opcode, as narrow as the length allows
+    /// (tex.web:11990).  Nothing is drawn and the cursor stays put.
+    fn special(&mut self, bytes: &[u8]) {
+        let n = bytes.len();
+        if n == 0 {
+            return;
+        }
+        let width = if n < 0x100 {
+            1
+        } else if n < 0x1_0000 {
+            2
+        } else if n < 0x100_0000 {
+            3
+        } else {
+            4
+        };
+        self.byte(XXX1 + width - 1);
+        for i in (0..width).rev() {
+            self.byte(((n >> (8 * i)) & 0xff) as u8);
+        }
+        self.out.extend_from_slice(bytes);
+    }
+
     /// Set one character and advance the reference point by its width: the
     /// viewer does the same, so the next movement has to be measured from
     /// where the character left it (tex.web:11840).
@@ -568,7 +594,8 @@ fn collect_fonts(list: &[Node], out: &mut Vec<u16>) {
             | Node::Penalty(_)
             | Node::Rule(_)
             | Node::Ins(_)
-            | Node::Mark(_) => {}
+            | Node::Mark(_)
+            | Node::Special(_) => {}
         }
     }
 }

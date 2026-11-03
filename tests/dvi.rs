@@ -102,6 +102,9 @@ enum Op {
     PostPost {
         post: i32,
     },
+    Xxx {
+        bytes: Vec<u8>,
+    },
 }
 
 struct Reader<'a> {
@@ -135,6 +138,12 @@ impl<'a> Reader<'a> {
         }
         let shift = 64 - 8 * i32::try_from(width).expect("a width");
         ((value << shift) >> shift) as i32
+    }
+
+    fn bytes(&mut self, length: usize) -> &'a [u8] {
+        let out = &self.bytes[self.at..self.at + length];
+        self.at += length;
+        out
     }
 
     fn string(&mut self, length: usize) -> String {
@@ -194,6 +203,13 @@ impl<'a> Reader<'a> {
                 }
             }
             171..=234 => Op::FntNum(code - 171),
+            239..=242 => {
+                let width = usize::from(code - 238);
+                let n = usize::try_from(self.unsigned(width)).expect("a special length");
+                Op::Xxx {
+                    bytes: self.bytes(n).to_vec(),
+                }
+            }
             243..=246 => {
                 let width = usize::from(code - 242);
                 let id = u8::try_from(self.unsigned(width)).expect("a font number");
@@ -587,6 +603,34 @@ fn rule_success_a_pattern_with_no_size_draws_nothing() {
         !ops.iter().any(|op| matches!(op, Op::SetRule { .. })),
         "a pattern with no width would repeat forever"
     );
+}
+
+#[test]
+fn rule_success_a_special_becomes_an_xxx_opcode() {
+    // The whatsit sits between two rules and draws nothing: the cursor does
+    // not move, and the bytes are the ones \special was given.
+    let list = vec![
+        Node::rule(100, 100, 0),
+        Node::special(b"hello".to_vec()),
+        Node::rule(100, 100, 0),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let ops = codes(&bytes);
+    assert!(
+        ops.contains(&Op::Xxx {
+            bytes: b"hello".to_vec()
+        }),
+        "the special is an xxx opcode"
+    );
+    // Two rules, and the only movement is the first rule's width: the
+    // whatsit between them moved nothing.
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Op::SetRule { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(right_steps(&ops), vec![100]);
 }
 
 #[test]
