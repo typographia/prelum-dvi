@@ -262,7 +262,7 @@ impl<'a> Writer<'a> {
                 | Node::Discretionary(_)
                 // An insertion draws nothing where it sits; its material is
                 // in \box<n> when the page fires (tex.web:19766).
-                | Node::Ins(_) | Node::Mark(_) => {}
+                | Node::Ins(_) | Node::Mark(_) | Node::Adjust(_) => {}
             }
         }
     }
@@ -330,7 +330,11 @@ impl<'a> Writer<'a> {
                     x = x.saturating_add(width);
                 }
                 Node::Kern(w) => x = x.saturating_add(*w),
-                Node::Penalty(_) | Node::Discretionary(_) | Node::Ins(_) | Node::Mark(_) => {}
+                Node::Penalty(_)
+                | Node::Discretionary(_)
+                | Node::Ins(_)
+                | Node::Mark(_)
+                | Node::Adjust(_) => {}
             }
         }
     }
@@ -595,6 +599,7 @@ fn collect_fonts(list: &[Node], out: &mut Vec<u16>) {
             | Node::Rule(_)
             | Node::Ins(_)
             | Node::Mark(_)
+            | Node::Adjust(_)
             | Node::Special(_) => {}
         }
     }
