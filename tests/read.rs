@@ -371,6 +371,33 @@ fn rule_success_the_first_divergence_is_a_page_and_an_item() {
 }
 
 #[test]
+fn a_font_numbered_differently_is_the_same_font() {
+    // The same page, with cmr10 as 0 in one file and as 31 in the other, as
+    // pdftex would number it from the format.
+    let ours = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(0, "cmr10"),
+        fnt(0),
+        set(b'A'),
+        eop(),
+        post(),
+    ]);
+    let theirs = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(31, "cmr10"),
+        fnt(31),
+        set(b'A'),
+        eop(),
+        post(),
+    ]);
+    let a = read(&ours, &Widths).expect("the file reads");
+    let b = read(&theirs, &Widths).expect("the file reads");
+    assert_eq!(first_divergence(&a, &b), None);
+}
+
+#[test]
 fn rule_success_the_preamble_must_be_dvis() {
     assert_eq!(read(&[0; 20], &Widths), Err(ReadError::NotDvi));
     let mut other_units = pre("test");
@@ -422,7 +449,7 @@ fn a_written_page_reads_back() {
         setting: Default::default(),
     };
     let page = VList::packed(vec![Node::HList(hlist)], Target::Natural, MAX_DIMEN);
-    let bytes = write(&[page], &Fonts, b"test", &[0; 10]);
+    let bytes = write(&[page], &Fonts, b"test", &[[0; 10]]);
 
     assert_eq!(
         items(&bytes),

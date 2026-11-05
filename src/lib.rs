@@ -69,19 +69,22 @@ const ID_BYTE: u8 = 2;
 
 /// Write one page list as DVI.
 ///
-/// `counts` are \count0 through \count9, which every bop records; `comment`
-/// is the preamble's identification string.
+/// `counts` are \count0 through \count9, which every bop records, one entry
+/// per page: TeX reads them when the page is shipped (tex.web:12650).  A page
+/// with no entry records zeros.  `comment` is the preamble's identification
+/// string.
 #[must_use]
 pub fn write(
     pages: &[VList],
     fonts: &dyn FontTable,
     comment: &[u8],
-    counts: &[i32; 10],
+    counts: &[[i32; 10]],
 ) -> Vec<u8> {
     let mut w = Writer::new(fonts);
     w.preamble(comment);
-    for page in pages {
-        w.page(page, counts);
+    let zero = [0i32; 10];
+    for (index, page) in pages.iter().enumerate() {
+        w.page(page, counts.get(index).unwrap_or(&zero));
     }
     w.postamble();
     w.out

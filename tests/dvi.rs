@@ -31,7 +31,8 @@ impl FontTable for Fonts {
 const COUNTS: [i32; 10] = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn job(pages: Vec<VList>) -> Vec<u8> {
-    write(&pages, &Fonts, b"prelum test", &COUNTS)
+    let counts = vec![COUNTS; pages.len()];
+    write(&pages, &Fonts, b"prelum test", &counts)
 }
 
 fn hbox(list: Vec<Node>, dims: Dimensions) -> Node {

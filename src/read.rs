@@ -72,6 +72,11 @@ pub struct Document {
 }
 
 /// Where two documents first disagree.
+///
+/// A character is compared by the name of the font it was set in, not by its
+/// DVI number: the number is whatever the file assigned, and two files that
+/// set the same page may number cmr10 differently (pdftex takes the format's
+/// id, a fresh writer counts from zero).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Divergence {
     /// The page number, from zero.
@@ -151,7 +156,7 @@ pub fn first_divergence(ours: &Document, theirs: &Document) -> Option<Divergence
         for item in 0..a.len().max(b.len()) {
             let left = a.get(item).copied();
             let right = b.get(item).copied();
-            if left != right {
+            if !same_item(ours, theirs, left, right) {
                 return Some(Divergence {
                     page,
                     item,
@@ -162,6 +167,38 @@ pub fn first_divergence(ours: &Document, theirs: &Document) -> Option<Divergence
         }
     }
     None
+}
+
+/// Whether two items set the same thing in the same place.  Glyphs agree
+/// when their font *names* agree, because the numbers are the file's own.
+fn same_item(ours: &Document, theirs: &Document, left: Option<Item>, right: Option<Item>) -> bool {
+    match (left, right) {
+        (
+            Some(Item::Glyph {
+                font: a,
+                ch: ca,
+                h: ha,
+                v: va,
+            }),
+            Some(Item::Glyph {
+                font: b,
+                ch: cb,
+                h: hb,
+                v: vb,
+            }),
+        ) => ca == cb && ha == hb && va == vb && ours.font_name(a) == theirs.font_name(b),
+        (left, right) => left == right,
+    }
+}
+
+impl Document {
+    /// The name of a DVI font number, if the file defined it.
+    fn font_name(&self, number: u8) -> Option<&[u8]> {
+        self.fonts
+            .get(number as usize)?
+            .as_ref()
+            .map(|font| font.name.as_slice())
+    }
 }
 
 struct Reader<'a> {
