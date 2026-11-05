@@ -30,9 +30,7 @@ pub mod read;
 
 pub use read::{first_divergence, read, Divergence, Document, Item, Metrics, Page, ReadError};
 
-use prelum_box::{
-    is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Running, Scaled, VList,
-};
+use prelum_box::{is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Running, Scaled};
 
 /// A font as the DVI file records it (fnt_def, tex.web:11980).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,15 +115,19 @@ const Z_SEEN: u8 = 12;
 const DVI_BUF_SIZE: i32 = 16_384;
 const HALF_BUF: i32 = DVI_BUF_SIZE / 2;
 
-/// Write one page list as DVI.
+/// Write the shipped pages as DVI.
 ///
 /// `counts` are \count0 through \count9, which every bop records, one entry
 /// per page: TeX reads them when the page is shipped (tex.web:12650).  A page
 /// with no entry records zeros.  `comment` is the preamble's identification
 /// string.
+///
+/// A page is an hbox or a vbox: `ship_out` takes either and calls the matching
+/// list routine (tex.web:12738), so `\shipout\hbox{x}` is a legal page and its
+/// commands come from `hlist_out`, not `vlist_out`.
 #[must_use]
 pub fn write(
-    pages: &[VList],
+    pages: &[Node],
     fonts: &dyn FontTable,
     comment: &[u8],
     counts: &[[i32; 10]],
@@ -223,7 +225,17 @@ impl<'a> Writer<'a> {
         self.bytes(&comment[..comment.len().min(255)]);
     }
 
-    fn page(&mut self, page: &VList, counts: &[i32; 10]) {
+    fn page(&mut self, page: &Node, counts: &[i32; 10]) {
+        // `ship_out` is called with a box; anything else is a caller bug, not
+        // a page with nothing in it, so it is not silently written as empty.
+        let (list, setting, dims, vertical) = match page {
+            Node::VList(b) => (&b.list, b.setting, b.dims, true),
+            Node::HList(b) => (&b.list, b.setting, b.dims, false),
+            _ => {
+                debug_assert!(false, "a page must be an hbox or a vbox");
+                return;
+            }
+        };
         let at = i32::try_from(self.out.len()).unwrap_or(0);
         self.byte(BOP);
         for &c in counts {
@@ -235,23 +247,25 @@ impl<'a> Writer<'a> {
         self.last_bop = at;
         self.page_count += 1;
 
-        self.max_v = self
-            .max_v
-            .max(page.dims.height.saturating_add(page.dims.depth));
-        self.max_h = self.max_h.max(page.dims.width);
+        self.max_v = self.max_v.max(dims.height.saturating_add(dims.depth));
+        self.max_h = self.max_h.max(dims.width);
 
         // `@<Initialize variables as |ship_out| begins@>` (tex.web:12289):
         // the reader starts at the origin and the nesting at -1, so the
-        // page's own vlist is level zero and writes no push.
+        // page's own box is level zero and writes no push.
         self.dvi_h = 0;
         self.dvi_v = 0;
         self.cur_h = 0;
         self.cur_s = -1;
         self.current = None;
         // `cur_v:=height(p)+v_offset` (tex.web:12737); vlist_out takes the
-        // height off again to reach the top edge.
-        self.cur_v = page.dims.height;
-        self.vlist_out(&page.list, page.setting, page.dims);
+        // height off again to reach the top edge, hlist_out uses it as is.
+        self.cur_v = dims.height;
+        if vertical {
+            self.vlist_out(list, setting, dims);
+        } else {
+            self.hlist_out(list, setting, dims);
+        }
         self.byte(EOP);
         self.cur_s = -1;
     }

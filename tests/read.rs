@@ -580,7 +580,7 @@ fn a_written_page_reads_back() {
         setting: Default::default(),
     };
     let page = VList::packed(vec![Node::HList(hlist)], Target::Natural, MAX_DIMEN);
-    let bytes = write(&[page], &Fonts, b"test", &[[0; 10]]);
+    let bytes = write(&[Node::VList(page)], &Fonts, b"test", &[[0; 10]]);
 
     assert_eq!(
         items(&bytes),

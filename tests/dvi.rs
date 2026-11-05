@@ -31,6 +31,7 @@ impl FontTable for Fonts {
 const COUNTS: [i32; 10] = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn job(pages: Vec<VList>) -> Vec<u8> {
+    let pages: Vec<Node> = pages.into_iter().map(Node::VList).collect();
     let counts = vec![COUNTS; pages.len()];
     write(&pages, &Fonts, b"prelum test", &counts)
 }
@@ -463,6 +464,30 @@ fn rule_success_a_page_starts_with_a_bop() {
         "the first page points at no earlier page"
     );
     assert_eq!(codes[2], Op::Eop);
+}
+
+#[test]
+fn rule_success_a_page_is_an_hbox_or_a_vbox() {
+    // `ship_out` takes either kind and calls the matching list routine
+    // (tex.web:12738): a rule on an hbox page is a `set_rule`, on a vbox page
+    // a `put_rule`.  A writer that only accepted vboxes dropped
+    // `\shipout\hbox{x}` without a word.
+    let hbox_page = hbox(
+        vec![Node::rule(1000, 100, 20)],
+        Dimensions::new(1000, 120, 0),
+    );
+    let vbox_page = Node::VList(page(vec![Node::rule(1000, 100, 20)]));
+    let counts = [COUNTS];
+    let h = codes(&write(&[hbox_page], &Fonts, b"prelum test", &counts));
+    let v = codes(&write(&[vbox_page], &Fonts, b"prelum test", &counts));
+    assert!(
+        h.iter().any(|op| matches!(op, Op::SetRule { .. })),
+        "an hbox page sets its rules"
+    );
+    assert!(
+        v.iter().any(|op| matches!(op, Op::PutRule { .. })),
+        "a vbox page puts its rules"
+    );
 }
 
 #[test]
