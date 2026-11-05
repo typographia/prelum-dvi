@@ -246,13 +246,13 @@ fn rule_success_a_movement_may_be_reused() {
         bop([0; 10]),
         fnt_def(0, "cmr10"),
         fnt(0),
-        right(30),
+        movement(148, 30), // w1: set w and move by it
         set(b'A'),
-        vec![147], // w0: move by the last right again
+        vec![147], // w0: move by w again
         set(b'B'),
-        down(40),
+        movement(162, 40), // y1: set y and move by it
         set(b'C'),
-        vec![161], // y0: move down by the last down again
+        vec![161], // y0: move down by y again
         set(b'D'),
         eop(),
         post(),
@@ -283,6 +283,137 @@ fn rule_success_a_movement_may_be_reused() {
                 ch: u32::from(b'D'),
                 h: 90,
                 v: 80
+            },
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_right_does_not_set_w() {
+    // Only w1..w4 change w (dvitype.web:521).  A right moves, and a w0 that
+    // follows moves by whatever w was before, which here is nothing.
+    let bytes = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(0, "cmr10"),
+        fnt(0),
+        right(30),
+        set(b'A'),
+        vec![147], // w0
+        set(b'B'),
+        down(40),
+        set(b'C'),
+        vec![161], // y0
+        set(b'D'),
+        eop(),
+        post(),
+    ]);
+    assert_eq!(
+        items(&bytes),
+        vec![
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'A'),
+                h: 30,
+                v: 0
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'B'),
+                h: 40,
+                v: 0
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'C'),
+                h: 50,
+                v: 40
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'D'),
+                h: 60,
+                v: 40
+            },
+        ]
+    );
+}
+
+#[test]
+fn rule_failure_a_right_does_not_set_w_1() {
+    // w1 sets w, and the w0 that follows moves by it again.
+    let bytes = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(0, "cmr10"),
+        fnt(0),
+        movement(148, 30), // w1 30
+        set(b'A'),
+        vec![147], // w0
+        set(b'B'),
+        eop(),
+        post(),
+    ]);
+    assert_eq!(
+        items(&bytes),
+        vec![
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'A'),
+                h: 30,
+                v: 0
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'B'),
+                h: 70,
+                v: 0
+            },
+        ]
+    );
+}
+
+#[test]
+fn rule_success_a_pop_restores_the_registers() {
+    // A push saves w, x, y and z as well as the position, so a movement
+    // inside a box cannot change what a w0 outside it means
+    // (dvitype.web:499).
+    let bytes = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(0, "cmr10"),
+        fnt(0),
+        movement(148, 30), // w1 30
+        set(b'A'),
+        vec![141],         // push
+        movement(148, 50), // w1 50 inside the box
+        vec![142],         // pop: w is 30 again
+        set(b'B'),
+        vec![147], // w0: 30, not 50
+        set(b'C'),
+        eop(),
+        post(),
+    ]);
+    assert_eq!(
+        items(&bytes),
+        vec![
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'A'),
+                h: 30,
+                v: 0
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'B'),
+                h: 40,
+                v: 0
+            },
+            Item::Glyph {
+                font: 0,
+                ch: u32::from(b'C'),
+                h: 80,
+                v: 0
             },
         ]
     );

@@ -5,22 +5,34 @@
 //! scene, which is what makes it the byte-comparable contract with pdftex.
 //!
 //! What is here: the preamble, one bop per page, the nodes of each page's
-//! list, the postamble, and the font definitions — once where a page first
-//! uses a font, and again in the postamble, where a reader that only scans
-//! the tail looks for them.  The reader goes the other way, back to the items
-//! a page sets and the places they land at, so that two files can be compared
-//! page by page and item by item.
+//! list, the postamble, and the font definitions — once where the file first
+//! draws with a font, inside whatever box that happens in (tex.web:12383),
+//! and again in the postamble, where a reader that only scans the tail looks
+//! for them.  The reader goes the other way, back to the items a page sets
+//! and the places they land at, so that two files can be compared page by
+//! page and item by item.
 //!
-//! What is not, in the writer: the movement stacks that let TeX reuse a
-//! previous \down/\right with y0/z0/w0/x0 (tex.web:12075), so the same page
-//! is a few bytes longer than pdftex's.  Colour, images and links have no DVI
-//! form and are dropped.
+//! The writer keeps two positions, as tex.web does: `cur_h`/`cur_v` where
+//! TeX's model has the reference point, and `dvi_h`/`dvi_v` where a reader
+//! thinks it is (tex.web:12261).  A movement is written only when the two
+//! disagree, and the movement stacks let it reuse an earlier command with
+//! `y0`/`z0`/`w0`/`x0`, rewriting that command to `y1`/`z1`/`w1`/`x1` in
+//! place while it is still in the buffer (tex.web:12075).  That is why the
+//! file is as short as pdftex's, and why a box that draws nothing leaves no
+//! `push`/`pop` pair behind (tex.web:11965).
+//!
+//! What is not, in the writer: pdftex's font numbers, which come from the
+//! format while a fresh writer numbers fonts in order of first use, so the
+//! two files cannot be compared byte for byte; colour, images and links,
+//! which have no DVI form and are dropped.
 
 pub mod read;
 
 pub use read::{first_divergence, read, Divergence, Document, Item, Metrics, Page, ReadError};
 
-use prelum_box::{is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Scaled, VList};
+use prelum_box::{
+    is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Running, Scaled, VList,
+};
 
 /// A font as the DVI file records it (fnt_def, tex.web:11980).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,14 +63,15 @@ const MAG: i32 = 1000;
 
 /// Opcodes (tex.web:11800 and the sections that follow).
 const SET1: u8 = 128;
-const EOP: u8 = 140;
-const BOP: u8 = 139;
 const SET_RULE: u8 = 132;
-const XXX1: u8 = 239;
+const PUT_RULE: u8 = 137;
+const BOP: u8 = 139;
+const EOP: u8 = 140;
 const PUSH: u8 = 141;
 const POP: u8 = 142;
 const RIGHT1: u8 = 143;
 const DOWN1: u8 = 157;
+const XXX1: u8 = 239;
 const FNT_NUM_0: u8 = 171;
 const FNT1: u8 = 235;
 const FNT_DEF1: u8 = 243;
@@ -66,6 +79,43 @@ const PRE: u8 = 247;
 const POST: u8 = 248;
 const POST_POST: u8 = 249;
 const ID_BYTE: u8 = 2;
+
+/// The distance from a `down`/`right` opcode to the matching `y`/`z` (or
+/// `w`/`x`) opcode.  The command codes have convenient arithmetic
+/// properties (tex.web:12069): `down1+4 == y0`, `down1+5 == y1`,
+/// `down1+9 == z0`, `down1+10 == z1`, and `right1` differs from `down1` by
+/// exactly the same offsets.
+const Y0_OFF: u8 = 4;
+const Y1_OFF: u8 = 5;
+const Z0_OFF: u8 = 9;
+const Z1_OFF: u8 = 10;
+
+/// What a movement command may still become (tex.web:12119).
+const Y_HERE: u8 = 1;
+const Z_HERE: u8 = 2;
+const YZ_OK: u8 = 3;
+const Y_OK: u8 = 4;
+const Z_OK: u8 = 5;
+const D_FIXED: u8 = 6;
+
+/// The search states, multiples of six so that they add to an `info`
+/// (tex.web:12184).
+const NONE_SEEN: u8 = 0;
+const Y_SEEN: u8 = 6;
+const Z_SEEN: u8 = 12;
+
+/// tex.web writes the DVI through a double buffer, half at a time, and a
+/// movement whose byte has left the buffer can no longer be rewritten
+/// (tex.web:11900).  The file is assembled in memory here, but the same two
+/// counters decide which bytes are still editable.
+///
+/// The size is 800 in tex.web, but `tex.ch` turns it into a bound variable
+/// and TeX Live's `texmf.cnf` sets it to 16384, so that is the number the
+/// reference pdftex runs with.  It is observable: a document that repeats a
+/// movement more than a buffer apart gets two commands instead of a `y0`
+/// reuse.
+const DVI_BUF_SIZE: i32 = 16_384;
+const HALF_BUF: i32 = DVI_BUF_SIZE / 2;
 
 /// Write one page list as DVI.
 ///
@@ -90,6 +140,18 @@ pub fn write(
     w.out
 }
 
+/// One entry in the down or right stack (tex.web:12050).
+#[derive(Clone, Copy)]
+struct Movement {
+    /// The amount of motion.
+    width: Scaled,
+    /// The byte the command starts at, which is where a later movement
+    /// rewrites it (tex.web:12078).
+    location: usize,
+    /// What the command may still become.
+    info: u8,
+}
+
 struct Writer<'a> {
     out: Vec<u8>,
     fonts: &'a dyn FontTable,
@@ -97,14 +159,26 @@ struct Writer<'a> {
     numbers: Vec<Option<u8>>,
     /// The font the file currently selects.
     current: Option<u8>,
-    /// Where the file's reference point is, in scaled points.
-    h: Scaled,
-    v: Scaled,
-    /// The reference point at each push, which a pop restores.
-    saved: Vec<(Scaled, Scaled)>,
+    /// Where TeX's model has the reference point.
+    cur_h: Scaled,
+    cur_v: Scaled,
+    /// Where a DVI reader thinks the reference point is (tex.web:12284).
+    dvi_h: Scaled,
+    dvi_v: Scaled,
+    /// The depth of `hlist_out`/`vlist_out` nesting, -1 between pages
+    /// (tex.web:12287).
+    cur_s: i32,
+    /// The movements a later one may reuse, newest last (tex.web:12061).
+    down: Vec<Movement>,
+    right: Vec<Movement>,
+    /// tex.web's output buffer: `ptr` bytes of the current half are
+    /// written, `limit` is where that half ends, and `gone` counts the
+    /// bytes that have left it (tex.web:11900).
+    ptr: i32,
+    limit: i32,
+    gone: usize,
     /// The deepest push nesting the file reached.
     max_push: i32,
-    push: i32,
     /// The largest page dimensions, for the postamble.
     max_v: Scaled,
     max_h: Scaled,
@@ -121,11 +195,17 @@ impl<'a> Writer<'a> {
             fonts,
             numbers: Vec::new(),
             current: None,
-            h: 0,
-            v: 0,
-            saved: Vec::new(),
+            cur_h: 0,
+            cur_v: 0,
+            dvi_h: 0,
+            dvi_v: 0,
+            cur_s: -1,
+            down: Vec::new(),
+            right: Vec::new(),
+            ptr: 0,
+            limit: DVI_BUF_SIZE,
+            gone: 0,
             max_push: 0,
-            push: 0,
             max_v: 0,
             max_h: 0,
             last_bop: -1,
@@ -140,8 +220,7 @@ impl<'a> Writer<'a> {
         self.four(DEN);
         self.four(MAG);
         self.byte(u8::try_from(comment.len()).unwrap_or(255));
-        self.out
-            .extend_from_slice(&comment[..comment.len().min(255)]);
+        self.bytes(&comment[..comment.len().min(255)]);
     }
 
     fn page(&mut self, page: &VList, counts: &[i32; 10]) {
@@ -161,20 +240,20 @@ impl<'a> Writer<'a> {
             .max(page.dims.height.saturating_add(page.dims.depth));
         self.max_h = self.max_h.max(page.dims.width);
 
-        self.push = 0;
-        self.h = 0;
-        self.v = 0;
+        // `@<Initialize variables as |ship_out| begins@>` (tex.web:12289):
+        // the reader starts at the origin and the nesting at -1, so the
+        // page's own vlist is level zero and writes no push.
+        self.dvi_h = 0;
+        self.dvi_v = 0;
+        self.cur_h = 0;
+        self.cur_s = -1;
         self.current = None;
-        // Define the page's fonts before the page draws with them, so that a
-        // definition never sits inside a pushed box.
-        let mut used = Vec::new();
-        collect_fonts(&page.list, &mut used);
-        for font in used {
-            self.number(font);
-        }
-        // The page's origin is its top-left corner.
-        self.vlist(&page.list, 0, 0, page.setting, page.dims);
+        // `cur_v:=height(p)+v_offset` (tex.web:12737); vlist_out takes the
+        // height off again to reach the top edge.
+        self.cur_v = page.dims.height;
+        self.vlist_out(&page.list, page.setting, page.dims);
         self.byte(EOP);
+        self.cur_s = -1;
     }
 
     fn postamble(&mut self) {
@@ -201,268 +280,574 @@ impl<'a> Writer<'a> {
         self.byte(ID_BYTE);
         // At least four signature bytes, then pad to a multiple of four
         // (tex.web:12750).
-        self.out.extend_from_slice(&[223; 4]);
+        self.bytes(&[223; 4]);
         while self.out.len() % 4 != 0 {
             self.byte(223);
         }
     }
 
-    // ------------------------------------------------------------ nodes
+    // ------------------------------------------------------------ lists
 
-    /// A vertical list: the cursor moves down, and every item starts at the
-    /// top of the next one.
-    fn vlist(
-        &mut self,
-        list: &[Node],
-        x: Scaled,
-        top: Scaled,
-        setting: GlueSetting,
-        dims: Dimensions,
-    ) {
-        let mut y = top;
+    /// `hlist_out` (tex.web:12330): set the box's nodes along one baseline.
+    fn hlist_out(&mut self, list: &[Node], setting: GlueSetting, dims: Dimensions) {
+        self.cur_s += 1;
+        if self.cur_s > 0 {
+            self.byte(PUSH);
+        }
+        let save_loc = self.out.len();
+        self.max_push = self.max_push.max(self.cur_s);
+        let base_line = self.cur_v;
+        let left_edge = self.cur_h;
+        // `cur_g:=0; cur_glue:=0` (tex.web:12348): the glue of this list is
+        // rounded as a running total.
+        let mut running = Running::default();
         for node in list {
             match node {
+                Node::Glyph(g) => {
+                    self.synch_h();
+                    self.synch_v();
+                    self.select(g.font);
+                    self.character(g.ch, g.dims.width);
+                    self.dvi_h = self.cur_h;
+                }
+                Node::Ligature(l) => {
+                    self.synch_h();
+                    self.synch_v();
+                    self.select(l.font);
+                    self.character(l.ch, l.dims.width);
+                    self.dvi_h = self.cur_h;
+                }
                 Node::HList(b) => {
-                    let baseline = y.saturating_add(b.dims.height);
-                    // A positive shift moves the box down (tex.web:21035).
-                    self.move_to(x.saturating_add(b.shift), baseline);
-                    self.push();
-                    self.hlist(&b.list, x, baseline, b.setting, b.dims);
-                    self.pop();
-                    y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
+                    self.box_in_hlist(&b.list, b.dims, b.shift, b.setting, false, base_line);
                 }
                 Node::VList(b) => {
-                    self.move_to(x.saturating_add(b.shift), y);
-                    self.push();
-                    self.vlist(&b.list, x.saturating_add(b.shift), y, b.setting, b.dims);
-                    self.pop();
-                    y = y.saturating_add(b.dims.height).saturating_add(b.dims.depth);
+                    self.box_in_hlist(&b.list, b.dims, b.shift, b.setting, true, base_line);
                 }
                 Node::Rule(r) => {
                     let rule = resolve_rule(r.dims, dims);
-                    let height = rule.height.saturating_add(rule.depth);
-                    if height > 0 && rule.width > 0 {
-                        // The rule's bottom sits on the baseline it would
-                        // have had as a box (tex.web:12420).
-                        self.move_to(x, y.saturating_add(rule.height));
-                        self.byte(SET_RULE);
-                        self.four(height);
-                        self.four(rule.width);
-                    }
-                    y = y.saturating_add(height);
+                    self.rule_in_hlist(rule, base_line);
                 }
-                Node::Glue(g) => y = y.saturating_add(setting.width(*g)),
+                Node::Glue(g) => {
+                    self.cur_h = self.cur_h.saturating_add(setting.advance(*g, &mut running));
+                }
                 Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
-                    let height = setting.width(l.glue);
-                    self.leader_copies(l, x, y, height, false);
-                    y = y.saturating_add(height);
+                    let room = setting.advance(l.glue, &mut running);
+                    self.leaders_in_hlist(l, room, dims, base_line, left_edge);
+                    self.cur_h = self.cur_h.saturating_add(room);
                 }
-                Node::Kern(w) => y = y.saturating_add(*w),
+                Node::Kern(w) => self.cur_h = self.cur_h.saturating_add(*w),
                 Node::Penalty(_)
-                | Node::Glyph(_)
-                | Node::Ligature(_)
                 | Node::Discretionary(_)
-                // An insertion draws nothing where it sits; its material is
-                // in \box<n> when the page fires (tex.web:19766).
                 | Node::Ins(_)
                 | Node::Mark(_)
                 | Node::Write(_)
                 | Node::Adjust(_) => {}
             }
         }
+        self.prune_movements(save_loc);
+        if self.cur_s > 0 {
+            self.dvi_pop(save_loc);
+        }
+        self.cur_s -= 1;
     }
 
-    /// A horizontal list: the cursor moves right along one baseline.
-    fn hlist(
-        &mut self,
-        list: &[Node],
-        x: Scaled,
-        baseline: Scaled,
-        setting: GlueSetting,
-        dims: Dimensions,
-    ) {
-        let mut x = x;
+    /// `vlist_out` (tex.web:12526): stack the box's nodes down one column.
+    fn vlist_out(&mut self, list: &[Node], setting: GlueSetting, dims: Dimensions) {
+        self.cur_s += 1;
+        if self.cur_s > 0 {
+            self.byte(PUSH);
+        }
+        let save_loc = self.out.len();
+        self.max_push = self.max_push.max(self.cur_s);
+        let left_edge = self.cur_h;
+        self.cur_v = self.cur_v.saturating_sub(dims.height);
+        let top_edge = self.cur_v;
+        let mut running = Running::default();
         for node in list {
             match node {
-                Node::Glyph(g) => {
-                    self.move_to(x, baseline);
-                    self.select(g.font);
-                    self.character(g.ch, g.dims.width);
-                    x = x.saturating_add(g.dims.width);
-                }
-                Node::Ligature(l) => {
-                    self.move_to(x, baseline);
-                    self.select(l.font);
-                    self.character(l.ch, l.dims.width);
-                    x = x.saturating_add(l.dims.width);
-                }
                 Node::HList(b) => {
-                    let base = baseline.saturating_add(b.shift);
-                    self.move_to(x, base);
-                    self.push();
-                    self.hlist(&b.list, x, base, b.setting, b.dims);
-                    self.pop();
-                    x = x.saturating_add(b.dims.width);
+                    self.box_in_vlist(&b.list, b.dims, b.shift, b.setting, false, left_edge);
                 }
                 Node::VList(b) => {
-                    let top = baseline
-                        .saturating_add(b.shift)
-                        .saturating_sub(b.dims.height);
-                    self.move_to(x, top);
-                    self.push();
-                    self.vlist(&b.list, x, top, b.setting, b.dims);
-                    self.pop();
-                    x = x.saturating_add(b.dims.width);
+                    self.box_in_vlist(&b.list, b.dims, b.shift, b.setting, true, left_edge);
                 }
                 Node::Rule(r) => {
-                    let rule = resolve_rule(r.dims, dims);
-                    let height = rule.height.saturating_add(rule.depth);
-                    if height > 0 && rule.width > 0 {
-                        // The reference point goes to the rule's bottom while
-                        // it is drawn (tex.web:12420).
-                        self.move_to(x, baseline.saturating_add(rule.depth));
-                        self.byte(SET_RULE);
-                        self.four(height);
-                        self.four(rule.width);
-                    }
-                    x = x.saturating_add(rule.width);
+                    // Only the width is running in a vlist rule; its height
+                    // and depth are the rule's own (tex.web:12598).
+                    let width = if is_running(r.dims.width) {
+                        dims.width
+                    } else {
+                        r.dims.width
+                    };
+                    self.rule_in_vlist(Dimensions::new(width, r.dims.height, r.dims.depth));
                 }
-                Node::Glue(g) => x = x.saturating_add(setting.width(*g)),
+                Node::Glue(g) => {
+                    self.cur_v = self.cur_v.saturating_add(setting.advance(*g, &mut running));
+                }
                 Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
-                    let width = setting.width(l.glue);
-                    self.leader_copies(l, x, baseline, width, true);
-                    x = x.saturating_add(width);
+                    let room = setting.advance(l.glue, &mut running);
+                    self.leaders_in_vlist(l, room, dims, left_edge, top_edge);
+                    self.cur_v = self.cur_v.saturating_add(room);
                 }
-                Node::Kern(w) => x = x.saturating_add(*w),
+                Node::Kern(w) => self.cur_v = self.cur_v.saturating_add(*w),
+                // An insertion draws nothing where it sits; its material is
+                // in \box<n> when the page fires (tex.web:19766).
                 Node::Penalty(_)
+                | Node::Glyph(_)
+                | Node::Ligature(_)
                 | Node::Discretionary(_)
                 | Node::Ins(_)
                 | Node::Mark(_)
                 | Node::Write(_)
                 | Node::Adjust(_) => {}
             }
+        }
+        self.prune_movements(save_loc);
+        if self.cur_s > 0 {
+            self.dvi_pop(save_loc);
+        }
+        self.cur_s -= 1;
+    }
+
+    /// `@<Output a box in an hlist@>` (tex.web:12411).
+    fn box_in_hlist(
+        &mut self,
+        list: &[Node],
+        dims: Dimensions,
+        shift: Scaled,
+        setting: GlueSetting,
+        vertical: bool,
+        base_line: Scaled,
+    ) {
+        // A box with nothing in it only advances the cursor; TeX never
+        // pushes it, so there is no pop to cancel either.
+        if list.is_empty() {
+            self.cur_h = self.cur_h.saturating_add(dims.width);
+            return;
+        }
+        let save_h = self.dvi_h;
+        let save_v = self.dvi_v;
+        self.cur_v = base_line.saturating_add(shift);
+        let edge = self.cur_h;
+        if vertical {
+            self.vlist_out(list, setting, dims);
+        } else {
+            self.hlist_out(list, setting, dims);
+        }
+        self.dvi_h = save_h;
+        self.dvi_v = save_v;
+        self.cur_h = edge.saturating_add(dims.width);
+        self.cur_v = base_line;
+    }
+
+    /// `@<Output a box in a vlist@>` (tex.web:12586).
+    fn box_in_vlist(
+        &mut self,
+        list: &[Node],
+        dims: Dimensions,
+        shift: Scaled,
+        setting: GlueSetting,
+        vertical: bool,
+        left_edge: Scaled,
+    ) {
+        if list.is_empty() {
+            self.cur_v = self
+                .cur_v
+                .saturating_add(dims.height)
+                .saturating_add(dims.depth);
+            return;
+        }
+        self.cur_v = self.cur_v.saturating_add(dims.height);
+        self.synch_v();
+        let save_h = self.dvi_h;
+        let save_v = self.dvi_v;
+        self.cur_h = left_edge.saturating_add(shift);
+        if vertical {
+            self.vlist_out(list, setting, dims);
+        } else {
+            self.hlist_out(list, setting, dims);
+        }
+        self.dvi_h = save_h;
+        self.dvi_v = save_v;
+        self.cur_v = save_v.saturating_add(dims.depth);
+        self.cur_h = left_edge;
+    }
+
+    /// `@<Output a rule in an hlist@>` (tex.web:12421).
+    fn rule_in_hlist(&mut self, rule: Dimensions, base_line: Scaled) {
+        let thickness = rule.height.saturating_add(rule.depth);
+        if thickness > 0 && rule.width > 0 {
+            self.synch_h();
+            self.cur_v = base_line.saturating_add(rule.depth);
+            self.synch_v();
+            self.byte(SET_RULE);
+            self.four(thickness);
+            self.four(rule.width);
+            self.cur_v = base_line;
+            // set_rule moves the reader's reference point; TeX's own cursor
+            // is advanced by the same amount below.
+            self.dvi_h = self.dvi_h.saturating_add(rule.width);
+        }
+        self.cur_h = self.cur_h.saturating_add(rule.width);
+    }
+
+    /// `@<Output a rule in a vlist@>` (tex.web:12597).
+    fn rule_in_vlist(&mut self, rule: Dimensions) {
+        let thickness = rule.height.saturating_add(rule.depth);
+        self.cur_v = self.cur_v.saturating_add(thickness);
+        if thickness > 0 && rule.width > 0 {
+            self.synch_h();
+            self.synch_v();
+            // put_rule leaves the reference point alone, which is what a
+            // vertical rule needs: the cursor has already moved past it.
+            self.byte(PUT_RULE);
+            self.four(thickness);
+            self.four(rule.width);
         }
     }
 
     // ----------------------------------------------------------- leaders
 
-    /// Draw the copies a leader stands for (tex.web:22070).  The glue has
-    /// already been stretched by the packer, so its final width says how
-    /// much room the copies have; the kind says where the leftover goes.
-    fn leader_copies(&mut self, l: &Leaders, x: Scaled, y: Scaled, room: Scaled, horizontal: bool) {
-        let step = if horizontal {
-            l.leader.dims().width
-        } else {
-            let d = l.leader.dims();
-            d.height.saturating_add(d.depth)
-        };
+    /// `@<Output leaders in an hlist@>` (tex.web:12462).
+    fn leaders_in_hlist(
+        &mut self,
+        l: &Leaders,
+        room: Scaled,
+        dims: Dimensions,
+        base_line: Scaled,
+        left_edge: Scaled,
+    ) {
+        if let Node::Rule(r) = &*l.leader {
+            // A rule pattern is one rule as wide as the glue, not a row of
+            // copies (tex.web:12464).
+            let rule = resolve_rule(r.dims, dims);
+            let thickness = rule.height.saturating_add(rule.depth);
+            if thickness > 0 && room > 0 {
+                self.synch_h();
+                self.cur_v = base_line.saturating_add(rule.depth);
+                self.synch_v();
+                self.byte(SET_RULE);
+                self.four(thickness);
+                self.four(room);
+                self.cur_v = base_line;
+                self.dvi_h = self.dvi_h.saturating_add(room);
+            }
+            return;
+        }
+        let step = l.leader.dims().width;
         // A pattern with no size would repeat forever, and TeX draws nothing
-        // for it (tex.web:22080).
+        // for it (tex.web:12469).
         if step <= 0 || room <= 0 {
             return;
         }
-        let count = (room / step).max(0);
-        if count == 0 {
-            return;
-        }
-        let leftover = room.saturating_sub(count.saturating_mul(step));
-        let (first, spacing) = match l.kind {
-            LeaderKind::Normal => (0, step),
-            LeaderKind::Centered => (leftover / 2, step),
+        // TeX adds ten units to the room to compensate for the rounding of
+        // the glue, then takes them off again at the end (tex.web:12470).
+        let space = room.saturating_add(10);
+        let edge = self.cur_h.saturating_add(space);
+        let mut lx = 0;
+        match l.kind {
+            LeaderKind::Normal => {
+                let save = self.cur_h;
+                let copies = self.cur_h.saturating_sub(left_edge) / step;
+                self.cur_h = left_edge.saturating_add(step.saturating_mul(copies));
+                if self.cur_h < save {
+                    self.cur_h = self.cur_h.saturating_add(step);
+                }
+            }
+            LeaderKind::Centered => {
+                let leftover = space % step;
+                self.cur_h = self.cur_h.saturating_add(leftover / 2);
+            }
             // The copies keep their size and the leftover is spread between
             // them, so the last one ends where the glue does.
             LeaderKind::Expanded => {
-                if count == 1 {
-                    (0, step)
-                } else {
-                    (0, step.saturating_add(leftover / (count - 1)))
+                let copies = space / step;
+                let leftover = space % step;
+                lx = leftover / (copies + 1);
+                self.cur_h = self
+                    .cur_h
+                    .saturating_add((leftover - (copies - 1) * lx) / 2);
+            }
+        }
+        while self.cur_h.saturating_add(step) <= edge {
+            self.copy_in_hlist(&l.leader, base_line);
+            self.cur_h = self.dvi_h.saturating_add(step).saturating_add(lx);
+        }
+        self.cur_h = edge.saturating_sub(10);
+    }
+
+    /// `@<Output leaders in a vlist@>` (tex.web:12631).
+    fn leaders_in_vlist(
+        &mut self,
+        l: &Leaders,
+        room: Scaled,
+        dims: Dimensions,
+        left_edge: Scaled,
+        top_edge: Scaled,
+    ) {
+        if let Node::Rule(r) = &*l.leader {
+            // The glue's width is the rule's height, and the rule's own
+            // width is the thickness across (tex.web:12633).
+            let width = if is_running(r.dims.width) {
+                dims.width
+            } else {
+                r.dims.width
+            };
+            if room > 0 && width > 0 {
+                self.synch_h();
+                self.synch_v();
+                self.byte(PUT_RULE);
+                self.four(room);
+                self.four(width);
+            }
+            return;
+        }
+        let d = l.leader.dims();
+        let step = d.height.saturating_add(d.depth);
+        if step <= 0 || room <= 0 {
+            return;
+        }
+        let space = room.saturating_add(10);
+        let edge = self.cur_v.saturating_add(space);
+        let mut lx = 0;
+        match l.kind {
+            LeaderKind::Normal => {
+                let save = self.cur_v;
+                let copies = self.cur_v.saturating_sub(top_edge) / step;
+                self.cur_v = top_edge.saturating_add(step.saturating_mul(copies));
+                if self.cur_v < save {
+                    self.cur_v = self.cur_v.saturating_add(step);
                 }
             }
+            LeaderKind::Centered => {
+                let leftover = space % step;
+                self.cur_v = self.cur_v.saturating_add(leftover / 2);
+            }
+            LeaderKind::Expanded => {
+                let copies = space / step;
+                let leftover = space % step;
+                lx = leftover / (copies + 1);
+                self.cur_v = self
+                    .cur_v
+                    .saturating_add((leftover - (copies - 1) * lx) / 2);
+            }
+        }
+        while self.cur_v.saturating_add(step) <= edge {
+            self.copy_in_vlist(&l.leader, left_edge, step, lx);
+        }
+        self.cur_v = edge.saturating_sub(10);
+    }
+
+    /// `@<Output a leader box at |cur_h|, ...@>` (tex.web:12514).
+    fn copy_in_hlist(&mut self, leader: &Node, base_line: Scaled) {
+        let Some((list, dims, shift, setting, vertical)) = leader_box(leader) else {
+            return;
         };
-        for i in 0..count {
-            let at = first.saturating_add(spacing.saturating_mul(i));
-            self.leader_copy(&l.leader, x, y, at, horizontal);
+        // The vertical motion is synchronized first, as TeX does, so that a
+        // page's opcodes come out in the same order as pdftex's.
+        self.cur_v = base_line.saturating_add(shift);
+        self.synch_v();
+        let save_v = self.dvi_v;
+        self.synch_h();
+        let save_h = self.dvi_h;
+        if vertical {
+            self.vlist_out(list, setting, dims);
+        } else {
+            self.hlist_out(list, setting, dims);
+        }
+        self.dvi_v = save_v;
+        self.dvi_h = save_h;
+        self.cur_v = base_line;
+    }
+
+    /// `@<Output a leader box at |cur_v|, ...@>` (tex.web:12667).
+    fn copy_in_vlist(&mut self, leader: &Node, left_edge: Scaled, step: Scaled, lx: Scaled) {
+        let Some((list, dims, shift, setting, vertical)) = leader_box(leader) else {
+            return;
+        };
+        self.cur_h = left_edge.saturating_add(shift);
+        self.synch_h();
+        let save_h = self.dvi_h;
+        self.cur_v = self.cur_v.saturating_add(dims.height);
+        self.synch_v();
+        let save_v = self.dvi_v;
+        if vertical {
+            self.vlist_out(list, setting, dims);
+        } else {
+            self.hlist_out(list, setting, dims);
+        }
+        self.dvi_v = save_v;
+        self.dvi_h = save_h;
+        self.cur_h = left_edge;
+        self.cur_v = save_v
+            .saturating_sub(dims.height)
+            .saturating_add(step)
+            .saturating_add(lx);
+    }
+
+    // -------------------------------------------------------- movements
+
+    /// `synch_h` (tex.web:12276): bring the reader's position to TeX's.
+    fn synch_h(&mut self) {
+        if self.cur_h != self.dvi_h {
+            let by = self.cur_h.saturating_sub(self.dvi_h);
+            self.movement(by, RIGHT1);
+            self.dvi_h = self.cur_h;
         }
     }
 
-    /// One copy of the pattern, placed |at| from the start of the glue.
-    fn leader_copy(&mut self, leader: &Node, x: Scaled, y: Scaled, at: Scaled, horizontal: bool) {
-        match leader {
-            Node::HList(b) => {
-                let base = if horizontal {
-                    y.saturating_add(b.shift)
+    /// `synch_v` (tex.web:12279).
+    fn synch_v(&mut self) {
+        if self.cur_v != self.dvi_v {
+            let by = self.cur_v.saturating_sub(self.dvi_v);
+            self.movement(by, DOWN1);
+            self.dvi_v = self.cur_v;
+        }
+    }
+
+    /// `movement` (tex.web:12072): write a right or down command, reusing an
+    /// earlier one of the same width when the stacks allow it.
+    fn movement(&mut self, w: Scaled, o: u8) {
+        let location = self.out.len();
+        let reuse;
+        {
+            let stack = if o == DOWN1 {
+                &mut self.down
+            } else {
+                &mut self.right
+            };
+            stack.push(Movement {
+                width: w,
+                location,
+                info: YZ_OK,
+            });
+            let q = stack.len() - 1;
+            // `@<Look at the other stack entries until deciding...@>`
+            // (tex.web:12188).
+            let mut mstate = NONE_SEEN;
+            let mut found = None;
+            let mut p = q;
+            while p > 0 {
+                p -= 1;
+                let entry = stack[p];
+                if entry.width == w {
+                    // `@<Consider a node with matching width...@>`
+                    // (tex.web:12207).
+                    let case = mstate + entry.info;
+                    let as_y = case == NONE_SEEN + YZ_OK
+                        || case == NONE_SEEN + Y_OK
+                        || case == Z_SEEN + YZ_OK
+                        || case == Z_SEEN + Y_OK;
+                    let as_z =
+                        case == NONE_SEEN + Z_OK || case == Y_SEEN + YZ_OK || case == Y_SEEN + Z_OK;
+                    let hit = case == NONE_SEEN + Y_HERE
+                        || case == NONE_SEEN + Z_HERE
+                        || case == Y_SEEN + Z_HERE
+                        || case == Z_SEEN + Y_HERE;
+                    if as_y || as_z {
+                        // A byte that has left the buffer can no longer be
+                        // rewritten (tex.web:12210).
+                        if entry.location < self.gone {
+                            break;
+                        }
+                        // `@<Change buffered instruction to |y|...@>`
+                        self.out[entry.location] += if as_y { Y1_OFF } else { Z1_OFF };
+                        stack[p].info = if as_y { Y_HERE } else { Z_HERE };
+                        found = Some(p);
+                        break;
+                    }
+                    if hit {
+                        found = Some(p);
+                        break;
+                    }
                 } else {
-                    y
-                };
-                let left = if horizontal { x.saturating_add(at) } else { x };
-                self.move_to(left, base);
-                self.push();
-                self.hlist(&b.list, left, base, b.setting, b.dims);
-                self.pop();
-            }
-            Node::VList(b) => {
-                let left = if horizontal { x.saturating_add(at) } else { x };
-                let top = if horizontal { y } else { y.saturating_add(at) };
-                self.move_to(left, top);
-                self.push();
-                self.vlist(&b.list, left, top, b.setting, b.dims);
-                self.pop();
-            }
-            Node::Rule(r) => {
-                let rule = resolve_rule(r.dims, Dimensions::ZERO);
-                let height = rule.height.saturating_add(rule.depth);
-                if height > 0 && rule.width > 0 {
-                    let left = if horizontal { x.saturating_add(at) } else { x };
-                    let top = if horizontal {
-                        y.saturating_sub(rule.height)
-                    } else {
-                        y.saturating_add(at)
-                    };
-                    self.move_to(left, top);
-                    self.byte(SET_RULE);
-                    self.four(height);
-                    self.four(rule.width);
+                    let case = mstate + entry.info;
+                    if case == NONE_SEEN + Y_HERE {
+                        mstate = Y_SEEN;
+                    } else if case == NONE_SEEN + Z_HERE {
+                        mstate = Z_SEEN;
+                    } else if case == Y_SEEN + Z_HERE || case == Z_SEEN + Y_HERE {
+                        // Two different kinds of command lie in between, so
+                        // no single y or z can stand for both.
+                        break;
+                    }
                 }
             }
-            _ => {}
+            reuse = match found {
+                Some(p) => {
+                    // `@<Generate a |y0| or |z0| command...@>` (tex.web:12131).
+                    let info = stack[p].info;
+                    stack[q].info = info;
+                    let y = info == Y_HERE;
+                    let mut i = q;
+                    while i > p + 1 {
+                        i -= 1;
+                        let entry = &mut stack[i];
+                        if entry.info == YZ_OK {
+                            entry.info = if y { Z_OK } else { Y_OK };
+                        } else if (y && entry.info == Y_OK) || (!y && entry.info == Z_OK) {
+                            entry.info = D_FIXED;
+                        }
+                    }
+                    Some(o + if y { Y0_OFF } else { Z0_OFF })
+                }
+                None => None,
+            };
+        }
+        match reuse {
+            Some(op) => self.byte(op),
+            None => self.down_or_right(w, o),
+        }
+    }
+
+    /// `@<Generate a |down| or |right| command for |w|@>` (tex.web:12155):
+    /// the narrowest command that holds the value.
+    fn down_or_right(&mut self, w: Scaled, o: u8) {
+        let (width, op) = if (-8_388_608..8_388_608).contains(&w) {
+            if (-32_768..32_768).contains(&w) {
+                if (-128..128).contains(&w) {
+                    (1, o)
+                } else {
+                    (2, o + 1)
+                }
+            } else {
+                (3, o + 2)
+            }
+        } else {
+            (4, o + 3)
+        };
+        self.byte(op);
+        for i in (0..width).rev() {
+            self.byte(((w >> (8 * i)) & 0xff) as u8);
+        }
+    }
+
+    /// `prune_movements` (tex.web:12239): a movement made inside a box cannot
+    /// be reused outside it, because the pop restores the reader's w, x, y
+    /// and z as well as its position.
+    fn prune_movements(&mut self, at: usize) {
+        while self.down.last().is_some_and(|m| m.location >= at) {
+            self.down.pop();
+        }
+        while self.right.last().is_some_and(|m| m.location >= at) {
+            self.right.pop();
+        }
+    }
+
+    /// `dvi_pop` (tex.web:11970): a push with nothing between it and its pop
+    /// is not written at all.
+    fn dvi_pop(&mut self, at: usize) {
+        if at == self.out.len() && self.ptr > 0 {
+            self.out.pop();
+            self.ptr -= 1;
+        } else {
+            self.byte(POP);
         }
     }
 
     // ------------------------------------------------------------ output
-
-    /// Move the reference point to an absolute position.
-    fn move_to(&mut self, x: Scaled, y: Scaled) {
-        if y != self.v {
-            let by = y - self.v;
-            self.movement(DOWN1, by);
-            self.v = y;
-        }
-        if x != self.h {
-            let by = x - self.h;
-            self.movement(RIGHT1, by);
-            self.h = x;
-        }
-    }
-
-    /// A right or down command of the narrowest width that holds the value
-    /// (tex.web:12150).
-    fn movement(&mut self, op: u8, amount: Scaled) {
-        let (width, op) = if (-128..128).contains(&amount) {
-            (1, op)
-        } else if (-32_768..32_768).contains(&amount) {
-            (2, op + 1)
-        } else if (-8_388_608..8_388_608).contains(&amount) {
-            (3, op + 2)
-        } else {
-            (4, op + 3)
-        };
-        self.byte(op);
-        for i in (0..width).rev() {
-            self.byte(((amount >> (8 * i)) & 0xff) as u8);
-        }
-    }
 
     /// A whatsit: an `xxx` opcode, as narrow as the length allows
     /// (tex.web:11990).  Nothing is drawn and the cursor stays put.
@@ -484,7 +869,7 @@ impl<'a> Writer<'a> {
         for i in (0..width).rev() {
             self.byte(((n >> (8 * i)) & 0xff) as u8);
         }
-        self.out.extend_from_slice(bytes);
+        self.bytes(bytes);
     }
 
     /// Set one character and advance the reference point by its width: the
@@ -497,7 +882,7 @@ impl<'a> Writer<'a> {
             self.byte(SET1);
             self.byte((ch & 0xff) as u8);
         }
-        self.h = self.h.saturating_add(width);
+        self.cur_h = self.cur_h.saturating_add(width);
     }
 
     fn select(&mut self, font: u16) {
@@ -543,73 +928,50 @@ impl<'a> Writer<'a> {
             self.four(def.design);
             self.byte(u8::try_from(def.area.len()).unwrap_or(0));
             self.byte(u8::try_from(def.name.len()).unwrap_or(0));
-            self.out.extend_from_slice(&def.area);
-            self.out.extend_from_slice(&def.name);
+            self.bytes(&def.area);
+            self.bytes(&def.name);
         }
     }
 
-    fn push(&mut self) {
-        self.byte(PUSH);
-        self.saved.push((self.h, self.v));
-        self.push += 1;
-        self.max_push = self.max_push.max(self.push);
-    }
-
-    fn pop(&mut self) {
-        self.byte(POP);
-        if let Some((h, v)) = self.saved.pop() {
-            self.h = h;
-            self.v = v;
-        }
-        self.push -= 1;
-    }
+    // ------------------------------------------------------------ bytes
 
     fn byte(&mut self, b: u8) {
         self.out.push(b);
+        self.ptr += 1;
+        if self.ptr == self.limit {
+            // `dvi_swap` (tex.web:11934): the buffer goes out a half at a
+            // time, so a movement in an earlier half can no longer change.
+            if self.limit == DVI_BUF_SIZE {
+                self.limit = HALF_BUF;
+                self.ptr = 0;
+            } else {
+                self.limit = DVI_BUF_SIZE;
+            }
+            self.gone += HALF_BUF as usize;
+        }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.byte(b);
+        }
     }
 
     fn four(&mut self, v: i32) {
-        self.out.extend_from_slice(&v.to_be_bytes());
+        self.bytes(&v.to_be_bytes());
     }
 
     fn two(&mut self, v: i32) {
-        self.out.extend_from_slice(&(v as i16).to_be_bytes());
+        self.bytes(&(v as i16).to_be_bytes());
     }
 }
 
-/// Every font a list draws with, in first-use order.
-fn collect_fonts(list: &[Node], out: &mut Vec<u16>) {
-    for node in list {
-        match node {
-            Node::Glyph(g) => {
-                if !out.contains(&g.font) {
-                    out.push(g.font);
-                }
-            }
-            Node::Ligature(l) => {
-                if !out.contains(&l.font) {
-                    out.push(l.font);
-                }
-            }
-            Node::HList(b) => collect_fonts(&b.list, out),
-            Node::VList(b) => collect_fonts(&b.list, out),
-            Node::Discretionary(d) => {
-                collect_fonts(&d.pre, out);
-                collect_fonts(&d.post, out);
-                collect_fonts(&d.replace, out);
-            }
-            // The copies draw with whatever the pattern draws with.
-            Node::Leaders(l) => collect_fonts(std::slice::from_ref(&l.leader), out),
-            Node::Glue(_)
-            | Node::Kern(_)
-            | Node::Penalty(_)
-            | Node::Rule(_)
-            | Node::Ins(_)
-            | Node::Mark(_)
-            | Node::Adjust(_)
-            | Node::Write(_)
-            | Node::Special(_) => {}
-        }
+/// The list and dimensions of a leader pattern that is a box.
+fn leader_box(leader: &Node) -> Option<(&[Node], Dimensions, Scaled, GlueSetting, bool)> {
+    match leader {
+        Node::HList(b) => Some((&b.list, b.dims, b.shift, b.setting, false)),
+        Node::VList(b) => Some((&b.list, b.dims, b.shift, b.setting, true)),
+        _ => None,
     }
 }
 

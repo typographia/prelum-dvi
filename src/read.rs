@@ -13,11 +13,11 @@
 //! place the second character of a word without them.
 //!
 //! What is here: the preamble, bop/eop, the movements (including the w/x/y/z
-//! stacks that pdftex uses and our writer does not yet), set_char and put,
-//! set_rule and put_rule, the font definitions and selections, and `xxx`
-//! specials, which are skipped because nothing in a special is comparable.
-//! What is not: `fnt_def` areas beyond the name, and the postamble's page
-//! list, which only a reader that seeks backwards would need.
+//! registers and the `w0`/`x0`/`y0`/`z0` commands that reuse them), set_char
+//! and put, set_rule and put_rule, the font definitions and selections, and
+//! `xxx` specials, which are skipped because nothing in a special is
+//! comparable.  What is not: `fnt_def` areas beyond the name, and the
+//! postamble's page list, which only a reader that seeks backwards would need.
 
 use crate::FontDef;
 
@@ -208,13 +208,16 @@ struct Reader<'a> {
     /// The reference point.
     h: i32,
     v: i32,
-    /// The movement stacks: right sets w, down sets y, and w0/y0 reuse them
-    /// (tex.web:12075).
+    /// The spacing registers.  Only w1..w4 set `w` and only y1..y4 set `y`:
+    /// a `right` or a `down` moves without touching them (dvitype.web:521).
     w: i32,
     x: i32,
     y: i32,
     z: i32,
-    saved: Vec<(i32, i32)>,
+    /// What a push saved: the position and all four registers, which a pop
+    /// restores (dvitype.web:499).  TeX's writer relies on that, because it
+    /// forgets the movements inside a box when the box ends (tex.web:12233).
+    saved: Vec<(i32, i32, i32, i32, i32, i32)>,
     fonts: Vec<Option<FontDef>>,
     current: Option<u8>,
     page: Option<Page>,
@@ -340,21 +343,25 @@ impl<'a> Reader<'a> {
             }
             138 => {} // nop
             141 => {
-                // push
-                self.saved.push((self.h, self.v));
+                // push: the position and the four registers (dvitype.web:499).
+                self.saved
+                    .push((self.h, self.v, self.w, self.x, self.y, self.z));
             }
             142 => {
                 // pop
-                if let Some((h, v)) = self.saved.pop() {
+                if let Some((h, v, w, x, y, z)) = self.saved.pop() {
                     self.h = h;
                     self.v = v;
+                    self.w = w;
+                    self.x = x;
+                    self.y = y;
+                    self.z = z;
                 }
             }
             143..=146 => {
+                // right1..right4 move by the operand; they do not set w.
                 let width = usize::from(op - 142);
-                let by = self.quantity(width)?;
-                self.h += by;
-                self.w = by;
+                self.h += self.quantity(width)?;
             }
             147..=151 => {
                 // w0..w4: move by w, and w stays.
@@ -371,11 +378,9 @@ impl<'a> Reader<'a> {
                 self.h += self.x;
             }
             157..=160 => {
-                // down1..down4
+                // down1..down4 move by the operand; they do not set y.
                 let width = usize::from(op - 156);
-                let by = self.quantity(width)?;
-                self.v += by;
-                self.y = by;
+                self.v += self.quantity(width)?;
             }
             161..=165 => {
                 // y0..y4

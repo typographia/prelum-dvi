@@ -78,15 +78,24 @@ enum Op {
         height: i32,
         width: i32,
     },
+    PutRule {
+        height: i32,
+        width: i32,
+    },
     Push,
     Pop,
     Right {
         by: i32,
         bytes: usize,
+        /// The register the command sets: `w` or `x`, with `bytes` zero for
+        /// the parameterless `w0`/`x0` (tex.web:12091).
+        register: Option<char>,
     },
     Down {
         by: i32,
         bytes: usize,
+        /// The register the command sets: `y` or `z`.
+        register: Option<char>,
     },
     FntNum(u8),
     FntDef {
@@ -111,11 +120,28 @@ enum Op {
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The spacing registers: right sets w and x, down sets y and z, and
+    /// `w0`/`x0`/`y0`/`z0` repeat them (tex.web:12091).
+    w: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    /// A push saves the four registers and a pop restores them, along with
+    /// the position, which these tests do not track (dvitype.web:499).
+    saved: Vec<(i32, i32, i32, i32)>,
 }
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, at: 0 }
+        Reader {
+            bytes,
+            at: 0,
+            w: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            saved: Vec::new(),
+        }
     }
 
     fn byte(&mut self) -> u8 {
@@ -175,7 +201,10 @@ impl<'a> Reader<'a> {
                 height: self.signed(4),
                 width: self.signed(4),
             },
-            137 => return self.op(),
+            137 => Op::PutRule {
+                height: self.signed(4),
+                width: self.signed(4),
+            },
             139 => {
                 let mut counts = [0; 10];
                 for count in &mut counts {
@@ -187,20 +216,83 @@ impl<'a> Reader<'a> {
                 }
             }
             140 => Op::Eop,
-            141 => Op::Push,
-            142 => Op::Pop,
+            141 => {
+                self.saved.push((self.w, self.x, self.y, self.z));
+                Op::Push
+            }
+            142 => {
+                if let Some((w, x, y, z)) = self.saved.pop() {
+                    self.w = w;
+                    self.x = x;
+                    self.y = y;
+                    self.z = z;
+                }
+                Op::Pop
+            }
             143..=146 => {
+                // right1..right4 move by the operand but do not set w.
                 let width = usize::from(code - 142);
                 Op::Right {
                     by: self.signed(width),
                     bytes: width,
+                    register: None,
+                }
+            }
+            147..=151 => {
+                // w0..w4: move by w; w1..w4 set it first.
+                let width = usize::from(code - 147);
+                if width > 0 {
+                    self.w = self.signed(width);
+                }
+                Op::Right {
+                    by: self.w,
+                    bytes: width,
+                    register: Some('w'),
+                }
+            }
+            152..=156 => {
+                // x0..x4.
+                let width = usize::from(code - 152);
+                if width > 0 {
+                    self.x = self.signed(width);
+                }
+                Op::Right {
+                    by: self.x,
+                    bytes: width,
+                    register: Some('x'),
                 }
             }
             157..=160 => {
+                // down1..down4 move by the operand but do not set y.
                 let width = usize::from(code - 156);
                 Op::Down {
                     by: self.signed(width),
                     bytes: width,
+                    register: None,
+                }
+            }
+            161..=165 => {
+                // y0..y4.
+                let width = usize::from(code - 161);
+                if width > 0 {
+                    self.y = self.signed(width);
+                }
+                Op::Down {
+                    by: self.y,
+                    bytes: width,
+                    register: Some('y'),
+                }
+            }
+            166..=170 => {
+                // z0..z4.
+                let width = usize::from(code - 166);
+                if width > 0 {
+                    self.z = self.signed(width);
+                }
+                Op::Down {
+                    by: self.z,
+                    bytes: width,
+                    register: Some('z'),
                 }
             }
             171..=234 => Op::FntNum(code - 171),
@@ -307,7 +399,9 @@ fn rights(bytes: &[u8]) -> Vec<(i32, usize)> {
     codes(bytes)
         .into_iter()
         .filter_map(|op| match op {
-            Op::Right { by, bytes } => Some((by, bytes)),
+            // A w or x command is a movement too, with no operand when the
+            // command is w0 or x0.
+            Op::Right { by, bytes, .. } => Some((by, bytes)),
             _ => None,
         })
         .collect()
@@ -389,11 +483,13 @@ fn rule_success_a_character_is_set_where_the_cursor_is() {
                 counts: COUNTS,
                 previous: -1,
             },
+            Op::Push,
+            // The definition is written where the file first draws with the
+            // font, inside the box that draws with it (tex.web:12383).
             Op::FntDef {
                 id: 0,
                 name: "cmr10".to_string()
             },
-            Op::Push,
             Op::FntNum(0),
             Op::Set {
                 ch: 65,
@@ -481,7 +577,7 @@ fn rule_success_a_pop_restores_the_reference_point() {
     // The inner box moves the cursor down and back; the outer pop has to put
     // it back on the baseline, so the rule that follows moves by ten.
     let inner = Node::VList(VList::packed(
-        vec![glyph(0, 65, 100)],
+        vec![Node::rule(100, 10, 0)],
         Target::Natural,
         MAX_DIMEN,
     ));
@@ -493,11 +589,93 @@ fn rule_success_a_pop_restores_the_reference_point() {
         .iter()
         .rposition(|op| *op == Op::Pop)
         .expect("the boxes are popped");
-    assert_eq!(
-        codes[last_pop + 1],
-        Op::Down { by: 10, bytes: 1 },
-        "the cursor is back on the page's first baseline"
+    let moved = match codes.get(last_pop + 1) {
+        Some(Op::Down { by, .. }) => *by,
+        other => panic!("no movement after the pop: {other:?}"),
+    };
+    assert_eq!(moved, 10, "the cursor is back on the page's first baseline");
+}
+
+#[test]
+fn rule_success_a_repeated_movement_is_reused() {
+    // The same width twice: the first command is rewritten to w2 and the
+    // second is the parameterless w0 that repeats it (tex.web:12131).
+    let list = vec![
+        glyph(0, 65, 1000),
+        Node::kern(1000),
+        glyph(0, 66, 1000),
+        Node::kern(1000),
+        glyph(0, 67, 1000),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    assert_eq!(rights(&bytes), vec![(1000, 2), (1000, 0)]);
+    assert!(
+        codes(&bytes).iter().any(|op| matches!(
+            op,
+            Op::Right {
+                register: Some('w'),
+                by: 1000,
+                bytes: 0
+            }
+        )),
+        "the second movement reuses the first"
     );
+}
+
+#[test]
+fn rule_failure_a_repeated_movement_is_reused_1() {
+    // Different widths are different commands: nothing is reused, and each
+    // movement carries its own operand.
+    let list = vec![
+        glyph(0, 65, 1000),
+        Node::kern(1000),
+        glyph(0, 66, 1000),
+        Node::kern(2000),
+        glyph(0, 67, 1000),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    assert_eq!(rights(&bytes), vec![(1000, 2), (2000, 2)]);
+}
+
+#[test]
+fn rule_success_an_empty_box_leaves_no_push() {
+    // A box that draws nothing would be a push immediately followed by its
+    // pop, and TeX cancels the pair (tex.web:11970).
+    let empty = hbox(Vec::new(), Dimensions::new(0, 0, 0));
+    let bytes = job(vec![page(vec![hbox(
+        vec![empty],
+        Dimensions::new(0, 0, 0),
+    )])]);
+    let ops = codes(&bytes);
+    assert!(!ops.contains(&Op::Push), "the push was cancelled");
+    assert!(!ops.contains(&Op::Pop), "the pop was cancelled");
+}
+
+#[test]
+fn rule_failure_an_empty_box_leaves_no_push_1() {
+    // A box that draws something is pushed, so its pop has a position to
+    // restore.
+    let bytes = job(vec![page(vec![natural_hbox(vec![glyph(0, 65, 100)])])]);
+    let ops = codes(&bytes);
+    assert!(ops.contains(&Op::Push));
+    assert!(ops.contains(&Op::Pop));
+}
+
+#[test]
+fn rule_success_a_vertical_rule_is_a_put_rule() {
+    // put_rule leaves the reference point alone, which a vlist rule needs:
+    // the cursor has already moved past its bottom (tex.web:12602).
+    let bytes = job(vec![page(vec![Node::rule(100, 10, 0)])]);
+    let ops = codes(&bytes);
+    assert!(ops.contains(&Op::PutRule {
+        height: 10,
+        width: 100
+    }));
+    assert!(!ops.contains(&Op::SetRule {
+        height: 10,
+        width: 100
+    }));
+    assert_eq!(downs(&bytes), vec![10], "the rule is drawn where it ends");
 }
 
 #[test]
@@ -557,18 +735,19 @@ fn right_steps(ops: &[Op]) -> Vec<i32> {
         .collect()
 }
 
-/// One leader node in a page of its own, with a rule of `width` filling
+/// One leader node in a page of its own, with a box of `width` filling
 /// `room`.
 fn leader_page(kind: LeaderKind, width: i32, room: i32) -> Vec<u8> {
-    let pattern = Node::rule(width, 100, 0);
+    let pattern = natural_hbox(vec![Node::rule(width, 100, 0)]);
     let leaders = Node::leaders(kind, Glue::new(room, 0, 0), pattern);
     job(vec![page(vec![natural_hbox(vec![leaders])])])
 }
 
 #[test]
 fn rule_success_a_leaders_start_at_the_start() {
-    // 10pt of room, a 3pt rule: three copies at 0, 3pt and 6pt, and the
-    // 1pt that does not fit stays at the end.
+    // 10pt of room, a 3pt pattern: three copies at 0, 3pt and 6pt, and the
+    // 1pt that does not fit stays at the end.  The second movement repeats
+    // the first with w0.
     let ops = codes(&leader_page(LeaderKind::Normal, 3 * 65_536, 10 * 65_536));
     let drawn = ops
         .iter()
@@ -580,21 +759,19 @@ fn rule_success_a_leaders_start_at_the_start() {
 
 #[test]
 fn rule_success_a_cleaders_splits_the_leftover() {
-    // The same 1pt is split between the two ends, so the first copy starts
-    // half a point in.
+    // TeX adds ten units to the room before it divides (tex.web:12470), so
+    // the leftover is 65546 rather than 65536 and the first copy starts
+    // 32773 units in.
     let ops = codes(&leader_page(LeaderKind::Centered, 3 * 65_536, 10 * 65_536));
-    assert_eq!(right_steps(&ops), vec![32_768, 3 * 65_536, 3 * 65_536]);
+    assert_eq!(right_steps(&ops), vec![32_773, 3 * 65_536, 3 * 65_536]);
 }
 
 #[test]
 fn rule_success_an_xleaders_spreads_the_leftover() {
-    // Three copies over 10pt: the 1pt that does not fit becomes half a point
-    // between each pair, so the last copy ends where the glue does.
+    // Three copies over 10pt: the 65546 units that do not fit become
+    // 16386 between each pair, with half of what is left over at each end.
     let ops = codes(&leader_page(LeaderKind::Expanded, 3 * 65_536, 10 * 65_536));
-    assert_eq!(
-        right_steps(&ops),
-        vec![3 * 65_536 + 32_768, 3 * 65_536 + 32_768]
-    );
+    assert_eq!(right_steps(&ops), vec![16_387, 212_994, 212_994]);
 }
 
 #[test]
@@ -603,6 +780,55 @@ fn rule_success_a_pattern_with_no_size_draws_nothing() {
     assert!(
         !ops.iter().any(|op| matches!(op, Op::SetRule { .. })),
         "a pattern with no width would repeat forever"
+    );
+}
+
+#[test]
+fn rule_success_a_rule_pattern_fills_the_glue() {
+    // A rule is not repeated: TeX draws one rule whose width is the glue's
+    // and whose height and depth are the pattern's (tex.web:12464).
+    let pattern = Node::rule(3 * 65_536, 100, 20);
+    let leaders = Node::leaders(LeaderKind::Normal, Glue::new(10 * 65_536, 0, 0), pattern);
+    let ops = codes(&job(vec![page(vec![natural_hbox(vec![leaders])])]));
+    let rules: Vec<(i32, i32)> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::SetRule { height, width } => Some((*height, *width)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules, vec![(120, 10 * 65_536)]);
+}
+
+#[test]
+fn rule_failure_a_vertical_rule_is_a_put_rule_1() {
+    // In an hlist the rule is a set_rule, which moves the reference point
+    // past it.
+    let bytes = job(vec![page(vec![hbox(
+        vec![Node::rule(100, 10, 0)],
+        Dimensions::new(100, 10, 0),
+    )])]);
+    let ops = codes(&bytes);
+    assert!(ops.contains(&Op::SetRule {
+        height: 10,
+        width: 100
+    }));
+    assert!(!ops.contains(&Op::PutRule {
+        height: 10,
+        width: 100
+    }));
+}
+
+#[test]
+fn rule_failure_a_rule_pattern_fills_the_glue_1() {
+    // A box pattern is repeated as many times as it fits, which is what the
+    // rule case does not do.
+    let ops = codes(&leader_page(LeaderKind::Normal, 3 * 65_536, 10 * 65_536));
+    assert_eq!(
+        ops.iter()
+            .filter(|op| matches!(op, Op::SetRule { .. }))
+            .count(),
+        3
     );
 }
 
@@ -623,15 +849,16 @@ fn rule_success_a_special_becomes_an_xxx_opcode() {
         }),
         "the special is an xxx opcode"
     );
-    // Two rules, and the only movement is the first rule's width: the
-    // whatsit between them moved nothing.
+    // Two rules, and no movement between them: set_rule advances both the
+    // reader's reference point and TeX's cursor, so the whatsit's neighbours
+    // are already where they belong.
     assert_eq!(
         ops.iter()
             .filter(|op| matches!(op, Op::SetRule { .. }))
             .count(),
         2
     );
-    assert_eq!(right_steps(&ops), vec![100]);
+    assert_eq!(right_steps(&ops), Vec::<i32>::new());
 }
 
 #[test]
