@@ -842,6 +842,39 @@ fn rule_success_a_rule_pattern_fills_the_glue() {
 }
 
 #[test]
+fn rule_success_a_rule_leader_in_a_vlist_covers_the_glue() {
+    // `fin_rule` adds the glue to `cur_v` before it puts the rule, and a
+    // `put_rule` grows upward from the current point, so the rule covers the
+    // glue (tex.web:12601).  A writer that puts the rule where the cursor
+    // stands draws it one glue too high.
+    let pattern = Node::rule(NULL_DIMEN, 2 * 65_536, 0);
+    let leaders = Node::leaders(LeaderKind::Normal, Glue::new(10 * 65_536, 0, 0), pattern);
+    let vbox = VList {
+        list: vec![leaders],
+        dims: Dimensions::new(100 * 65_536, 10 * 65_536, 0),
+        shift: 0,
+        setting: Default::default(),
+    };
+    let ops = codes(&job(vec![vbox]));
+    let at = ops
+        .iter()
+        .position(|op| matches!(op, Op::PutRule { .. }))
+        .expect("a rule pattern is put once");
+    assert_eq!(
+        ops[at],
+        Op::PutRule {
+            height: 10 * 65_536,
+            width: 100 * 65_536,
+        }
+    );
+    assert!(
+        matches!(ops[at - 1], Op::Down { by, .. } if by == 10 * 65_536),
+        "the rule is put at the end of the glue: {:?}",
+        ops[at - 1]
+    );
+}
+
+#[test]
 fn rule_failure_a_vertical_rule_is_a_put_rule_1() {
     // In an hlist the rule is a set_rule, which moves the reference point
     // past it.

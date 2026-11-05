@@ -606,12 +606,16 @@ impl<'a> Writer<'a> {
     ) {
         if let Node::Rule(r) = &*l.leader {
             // The glue's width is the rule's height, and the rule's own
-            // width is the thickness across (tex.web:12633).
+            // width is the thickness across (tex.web:12633).  `fin_rule`
+            // moves `cur_v` past the rule before it puts it, and a `put_rule`
+            // grows upward from the current point, so the rule covers the
+            // glue only if the cursor is at the end (tex.web:12601).
             let width = if is_running(r.dims.width) {
                 dims.width
             } else {
                 r.dims.width
             };
+            self.cur_v = self.cur_v.saturating_add(room);
             if room > 0 && width > 0 {
                 self.synch_h();
                 self.synch_v();
@@ -619,7 +623,6 @@ impl<'a> Writer<'a> {
                 self.four(room);
                 self.four(width);
             }
-            self.cur_v = self.cur_v.saturating_add(room);
             return;
         }
         let d = l.leader.dims();
