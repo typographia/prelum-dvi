@@ -333,8 +333,10 @@ impl<'a> Writer<'a> {
                 Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
                     let room = setting.advance(l.glue, &mut running);
+                    // The leaders routine leaves the cursor at the end of the
+                    // glue, because tex.web jumps to `next_p` and skips the
+                    // `move_past` that would add the width again (tex.web:12477).
                     self.leaders_in_hlist(l, room, dims, base_line, left_edge);
-                    self.cur_h = self.cur_h.saturating_add(room);
                 }
                 Node::Kern(w) => self.cur_h = self.cur_h.saturating_add(*w),
                 Node::Penalty(_)
@@ -389,7 +391,6 @@ impl<'a> Writer<'a> {
                 Node::Leaders(l) => {
                     let room = setting.advance(l.glue, &mut running);
                     self.leaders_in_vlist(l, room, dims, left_edge, top_edge);
-                    self.cur_v = self.cur_v.saturating_add(room);
                 }
                 Node::Kern(w) => self.cur_v = self.cur_v.saturating_add(*w),
                 // An insertion draws nothing where it sits; its material is
@@ -534,12 +535,14 @@ impl<'a> Writer<'a> {
                 self.cur_v = base_line;
                 self.dvi_h = self.dvi_h.saturating_add(room);
             }
+            self.cur_h = self.cur_h.saturating_add(room);
             return;
         }
         let step = l.leader.dims().width;
         // A pattern with no size would repeat forever, and TeX draws nothing
         // for it (tex.web:12469).
         if step <= 0 || room <= 0 {
+            self.cur_h = self.cur_h.saturating_add(room);
             return;
         }
         // TeX adds ten units to the room to compensate for the rounding of
@@ -602,11 +605,13 @@ impl<'a> Writer<'a> {
                 self.four(room);
                 self.four(width);
             }
+            self.cur_v = self.cur_v.saturating_add(room);
             return;
         }
         let d = l.leader.dims();
         let step = d.height.saturating_add(d.depth);
         if step <= 0 || room <= 0 {
+            self.cur_v = self.cur_v.saturating_add(room);
             return;
         }
         let space = room.saturating_add(10);

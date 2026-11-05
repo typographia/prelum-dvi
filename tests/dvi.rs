@@ -758,6 +758,22 @@ fn rule_success_a_leaders_start_at_the_start() {
 }
 
 #[test]
+fn rule_success_a_leader_run_ends_where_its_glue_ends() {
+    // The leaders branch jumps to `next_p`, so the glue is not added to the
+    // cursor a second time (tex.web:12477).  Three 3pt copies fill 9pt of the
+    // 10pt glue; TeX restores `dvi_h` after each copy, so the step to the
+    // rule is 4pt and not 1pt, but the rule still lands at 10pt.  A writer
+    // that adds the width again makes the steps sum to 19pt.
+    let pattern = natural_hbox(vec![Node::rule(3 * 65_536, 100, 0)]);
+    let leaders = Node::leaders(LeaderKind::Normal, Glue::new(10 * 65_536, 0, 0), pattern);
+    let after = Node::rule(65_536, 100, 0);
+    let ops = codes(&job(vec![page(vec![natural_hbox(vec![leaders, after])])]));
+    let steps = right_steps(&ops);
+    assert_eq!(steps, vec![3 * 65_536, 3 * 65_536, 4 * 65_536]);
+    assert_eq!(steps.iter().sum::<i32>(), 10 * 65_536);
+}
+
+#[test]
 fn rule_success_a_cleaders_splits_the_leftover() {
     // TeX adds ten units to the room before it divides (tex.web:12470), so
     // the leftover is 65546 rather than 65536 and the first copy starts
