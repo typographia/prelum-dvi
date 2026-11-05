@@ -872,12 +872,16 @@ impl<'a> Writer<'a> {
     // ------------------------------------------------------------ output
 
     /// A whatsit: an `xxx` opcode, as narrow as the length allows
-    /// (tex.web:11990).  Nothing is drawn and the cursor stays put.
+    /// (tex.web:11990).  Nothing is drawn, so the cursor stays where it was,
+    /// but `special_out` first brings the written position up to the
+    /// reference point (`synch_h; synch_v`, tex.web:24819): the whatsit is
+    /// emitted *after* the glue that precedes it, which is what makes a
+    /// colour special start at the right place.  An empty special is still
+    /// written, as `xxx1 0`.
     fn special(&mut self, bytes: &[u8]) {
+        self.synch_h();
+        self.synch_v();
         let n = bytes.len();
-        if n == 0 {
-            return;
-        }
         let width = if n < 0x100 {
             1
         } else if n < 0x1_0000 {

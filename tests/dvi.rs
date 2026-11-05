@@ -936,6 +936,47 @@ fn rule_success_a_special_becomes_an_xxx_opcode() {
 }
 
 #[test]
+fn rule_success_a_special_is_written_where_the_glue_before_it_ends() {
+    // `special_out` synchronises first (`synch_h; synch_v`, tex.web:24819),
+    // so a whatsit that follows a space is written at the position *after*
+    // the space.  Without it the special lands where the previous character
+    // ended, and dvips starts the colour one space too early.
+    let list = vec![
+        glyph(0, 65, 100),
+        Node::glue(Glue::new(200, 0, 0)),
+        Node::special(b"hi".to_vec()),
+        glyph(0, 66, 100),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let ops = codes(&bytes);
+    let special = ops
+        .iter()
+        .position(|op| matches!(op, Op::Xxx { .. }))
+        .expect("an xxx opcode");
+    assert_eq!(right_steps(&ops[..special]), vec![200]);
+    // The whatsit itself moves nothing.
+    assert!(right_steps(&ops[special..]).is_empty());
+}
+
+#[test]
+fn rule_failure_a_special_is_written_where_the_glue_before_it_ends_1() {
+    // With no glue before it the special is already where the cursor is, so
+    // synchronising writes no movement.
+    let list = vec![
+        glyph(0, 65, 100),
+        Node::special(b"hi".to_vec()),
+        glyph(0, 66, 100),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let ops = codes(&bytes);
+    let special = ops
+        .iter()
+        .position(|op| matches!(op, Op::Xxx { .. }))
+        .expect("an xxx opcode");
+    assert!(right_steps(&ops[..special]).is_empty());
+}
+
+#[test]
 fn rule_success_the_font_is_defined_once() {
     let list = vec![glyph(0, 65, 100), glyph(0, 66, 100)];
     let bytes = job(vec![page(vec![natural_hbox(list)])]);
