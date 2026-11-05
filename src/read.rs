@@ -309,7 +309,7 @@ impl<'a> Reader<'a> {
             0..=127 => self.set_glyph(u32::from(op))?,
             128..=131 => {
                 let width = usize::from(op - 127);
-                let ch = u32::try_from(self.quantity(width)?).map_err(|_| ReadError::NotDvi)?;
+                let ch = self.unsigned(width)?;
                 self.set_glyph(ch)?;
             }
             132 => {
@@ -326,7 +326,7 @@ impl<'a> Reader<'a> {
             133..=136 => {
                 // put: set the character, but do not advance the cursor.
                 let width = usize::from(op - 132);
-                let ch = u32::try_from(self.quantity(width)?).map_err(|_| ReadError::NotDvi)?;
+                let ch = self.unsigned(width)?;
                 self.place(ch)?;
             }
             137 => {
@@ -400,13 +400,13 @@ impl<'a> Reader<'a> {
             235..=238 => {
                 let width = usize::from(op - 234);
                 self.current =
-                    Some(u8::try_from(self.quantity(width)?).map_err(|_| ReadError::NotDvi)?);
+                    Some(u8::try_from(self.unsigned(width)?).map_err(|_| ReadError::NotDvi)?);
             }
             239..=242 => {
                 // xxx1..xxx4: a special, which has nothing comparable in it.
                 let width = usize::from(op - 238);
                 let length =
-                    usize::try_from(self.quantity(width)?).map_err(|_| ReadError::NotDvi)?;
+                    usize::try_from(self.unsigned(width)?).map_err(|_| ReadError::NotDvi)?;
                 self.take(length)?;
             }
             243..=246 => self.font_def(usize::from(op - 242))?,
@@ -441,7 +441,7 @@ impl<'a> Reader<'a> {
     }
 
     fn font_def(&mut self, width: usize) -> Result<(), ReadError> {
-        let id = u8::try_from(self.quantity(width)?).map_err(|_| ReadError::NotDvi)?;
+        let id = u8::try_from(self.unsigned(width)?).map_err(|_| ReadError::NotDvi)?;
         let checksum = self.quantity(4)? as u32;
         let scale = self.quantity(4)?;
         let design = self.quantity(4)?;
@@ -479,6 +479,17 @@ impl<'a> Reader<'a> {
         }
         let shift = 64 - 8 * i32::try_from(width).map_err(|_| ReadError::Truncated)?;
         Ok(((value << shift) >> shift) as i32)
+    }
+
+    /// An unsigned quantity: the character codes of `set1`..`set4`, the
+    /// length of a `xxx` and the ids of `fnt` and `fnt_def` are unsigned
+    /// bytes, and a length of 200 is not `-56` (`dvitype.web:307`).
+    fn unsigned(&mut self, width: usize) -> Result<u32, ReadError> {
+        let mut value: u32 = 0;
+        for &byte in self.take(width)? {
+            value = (value << 8) | u32::from(byte);
+        }
+        Ok(value)
     }
 
     fn byte(&mut self) -> Result<u8, ReadError> {

@@ -452,6 +452,39 @@ fn rule_success_a_font_number_selects_its_definition() {
 }
 
 #[test]
+fn rule_success_an_unsigned_quantity_is_read_unsigned() {
+    // The first thing pgf writes is a 200-byte PostScript header as a
+    // \special.  Read with the signed quantity reader its length is -56,
+    // and the file is rejected as "not a DVI file".
+    let mut xxx = vec![239, 200]; // xxx1, 200 bytes
+    xxx.extend_from_slice(&[b'x'; 200]);
+    let bytes = file(&[
+        pre("test"),
+        bop([0; 10]),
+        fnt_def(200, "cmr10"),
+        vec![235, 200], // fnt1, the font id 200
+        vec![128, 200], // set1, the character code 200
+        xxx,
+        eop(),
+        post(),
+    ]);
+    let document = read(&bytes, &Widths).expect("the file reads");
+    assert_eq!(
+        document.fonts[200].as_ref().expect("a definition").name,
+        b"cmr10"
+    );
+    assert_eq!(
+        document.pages[0].items[0],
+        Item::Glyph {
+            font: 200,
+            ch: 200,
+            h: 0,
+            v: 0
+        }
+    );
+}
+
+#[test]
 fn rule_success_the_first_divergence_is_a_page_and_an_item() {
     let one = file(&[
         pre("test"),
