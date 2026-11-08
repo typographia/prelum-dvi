@@ -829,8 +829,11 @@ impl<'a> Writer<'a> {
     /// `@<Generate a |down| or |right| command for |w|@>` (tex.web:12155):
     /// the narrowest command that holds the value.
     fn down_or_right(&mut self, w: Scaled, o: u8) {
+        // `movement` (tex.web:12161) chooses by `abs(w)`: a move of exactly
+        // -32768 is three bytes wide, not two, because the test is
+        // `abs(w)>=32768` and not `w>=-32768`.
         let (width, op) = if (-8_388_608..8_388_608).contains(&w) {
-            if (-32_768..32_768).contains(&w) {
+            if (-32_767..32_768).contains(&w) {
                 if (-128..128).contains(&w) {
                     (1, o)
                 } else {

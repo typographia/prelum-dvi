@@ -595,6 +595,25 @@ fn rule_success_the_movement_is_as_narrow_as_it_fits() {
         rights(&bytes),
         vec![(10, 1), (1000, 2), (100_000, 3), (20_000_000, 4)]
     );
+
+    // The boundary is `abs(w)`, the way TeX tests it (tex.web:12161):
+    // -32768 needs three bytes and -32767 two, and -128 one while -129 two.
+    let list = vec![
+        glyph(0, 65, 0),
+        Node::kern(-128),
+        glyph(0, 66, 0),
+        Node::kern(-129),
+        glyph(0, 67, 0),
+        Node::kern(32_767),
+        glyph(0, 68, 0),
+        Node::kern(-32_768),
+        glyph(0, 69, 0),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    assert_eq!(
+        rights(&bytes),
+        vec![(-128, 1), (-129, 2), (32_767, 2), (-32_768, 3)]
+    );
 }
 
 #[test]
