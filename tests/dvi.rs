@@ -1112,3 +1112,32 @@ fn rule_success_a_discretionary_is_dropped() {
         "a discretionary that survives to shipout prints nothing"
     );
 }
+
+#[test]
+fn rule_success_a_math_boundary_moves_the_cursor() {
+    // `kern_node,math_node: cur_h:=cur_h+width(p)` (tex.web:12401): the
+    // boundary takes `\mathsurround`'s room before and after the formula,
+    // so the glyph after it starts twelve points further right, and the
+    // boundary itself writes nothing into the file.
+    let bytes = job(vec![page(vec![natural_hbox(vec![
+        glyph(0, u32::from(b'A'), 100),
+        Node::Math(prelum_box::MathNode {
+            before: true,
+            width: 7,
+        }),
+        Node::Math(prelum_box::MathNode {
+            before: false,
+            width: 5,
+        }),
+        glyph(0, u32::from(b'B'), 100),
+    ])])]);
+    let movements: Vec<i32> = rights(&bytes).into_iter().map(|(by, _)| by).collect();
+    assert_eq!(movements, vec![12], "nothing but the boundary's room");
+    assert_eq!(
+        codes(&bytes)
+            .into_iter()
+            .filter(|op| matches!(op, Op::Set { .. }))
+            .count(),
+        2
+    );
+}

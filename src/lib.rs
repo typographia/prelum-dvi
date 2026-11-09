@@ -352,7 +352,11 @@ impl<'a> Writer<'a> {
                     // `move_past` that would add the width again (tex.web:12477).
                     self.leaders_in_hlist(l, room, dims, base_line, left_edge);
                 }
+                // `kern_node,math_node: cur_h:=cur_h+width(p)`
+                // (tex.web:12401): a formula's boundary takes
+                // `\mathsurround`'s room and writes nothing.
                 Node::Kern(w) => self.cur_h = self.cur_h.saturating_add(*w),
+                Node::Math(m) => self.cur_h = self.cur_h.saturating_add(m.width),
                 Node::Penalty(_)
                 | Node::Discretionary(_)
                 | Node::Ins(_)
@@ -418,7 +422,8 @@ impl<'a> Writer<'a> {
                 | Node::Mark(_)
                 | Node::Write(_)
                 | Node::Adjust(_)
-                | Node::SavePos => {}
+                | Node::SavePos
+                | Node::Math(_) => {}
             }
         }
         self.prune_movements(save_loc);
