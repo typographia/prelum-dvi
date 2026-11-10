@@ -338,7 +338,7 @@ impl<'a> Writer<'a> {
                     self.box_in_hlist(&b.list, b.dims, b.shift, b.setting, true, base_line);
                 }
                 Node::Rule(r) => {
-                    let rule = resolve_rule(r.dims, dims);
+                    let rule = prelum_box::resolve_rule(r.dims, dims);
                     self.rule_in_hlist(rule, base_line);
                 }
                 Node::Glue(g) => {
@@ -544,7 +544,7 @@ impl<'a> Writer<'a> {
         if let Node::Rule(r) = &*l.leader {
             // A rule pattern is one rule as wide as the glue, not a row of
             // copies (tex.web:12464).
-            let rule = resolve_rule(r.dims, dims);
+            let rule = prelum_box::resolve_rule(r.dims, dims);
             let thickness = rule.height.saturating_add(rule.depth);
             if thickness > 0 && room > 0 {
                 self.synch_h();
@@ -1011,18 +1011,3 @@ fn leader_box(leader: &Node) -> Option<(&[Node], Dimensions, Scaled, GlueSetting
     }
 }
 
-/// A running dimension takes the box's (tex.web:12418).
-fn resolve_rule(rule: Dimensions, box_dims: Dimensions) -> Dimensions {
-    let pick = |value: Scaled, of_box: Scaled| {
-        if is_running(value) {
-            of_box
-        } else {
-            value
-        }
-    };
-    Dimensions::new(
-        pick(rule.width, box_dims.width),
-        pick(rule.height, box_dims.height),
-        pick(rule.depth, box_dims.depth),
-    )
-}
