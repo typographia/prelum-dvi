@@ -4,8 +4,10 @@
 //! bytes back through a small decoder rather than comparing hex, so that a
 //! failure names the opcode that was wrong.
 
-use prelum_box::{Dimensions, Glue, HList, LeaderKind, Node, Target, VList, MAX_DIMEN, NULL_DIMEN};
-use prelum_dvi::{write, FontDef, FontTable};
+use prelum_box::{
+    Dimensions, Glue, HList, LeaderKind, Node, ShapedGlyph, Target, VList, MAX_DIMEN, NULL_DIMEN,
+};
+use prelum_dvi::{write, write_as, DviFormat, FontDef, FontTable};
 
 /// The fonts the tests use: cmr10 as id 0 and cmtt10 as id 1.
 struct Fonts;
@@ -31,9 +33,17 @@ impl FontTable for Fonts {
 const COUNTS: [i32; 10] = [7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 fn job(pages: Vec<VList>) -> Vec<u8> {
+    job_as(DviFormat::Dvi, pages, &Fonts)
+}
+
+fn job_xdv(pages: Vec<VList>) -> Vec<u8> {
+    job_as(DviFormat::Xdv, pages, &Fonts)
+}
+
+fn job_as(format: DviFormat, pages: Vec<VList>, fonts: &dyn FontTable) -> Vec<u8> {
     let pages: Vec<Node> = pages.into_iter().map(Node::VList).collect();
     let counts = vec![COUNTS; pages.len()];
-    write(&pages, &Fonts, b"prelum test", &counts)
+    write_as(format, &pages, fonts, b"prelum test", &counts)
 }
 
 fn hbox(list: Vec<Node>, dims: Dimensions) -> Node {
@@ -98,10 +108,31 @@ enum Op {
         /// The register the command sets: `y` or `z`.
         register: Option<char>,
     },
-    FntNum(u8),
+    FntNum(u32),
     FntDef {
-        id: u8,
+        id: u32,
         name: String,
+    },
+    /// XDV's native font definition (xetex.web:13890).
+    NativeFntDef {
+        id: u32,
+        size: i32,
+        flags: u16,
+        name: String,
+        index: u32,
+    },
+    /// XDV's glyph run (xetex.web:13897): a width, then one x/y offset and
+    /// a 16-bit glyph id per glyph.
+    SetGlyphs {
+        width: i32,
+        glyphs: Vec<(i32, i32, u16)>,
+    },
+    /// XDV's shaped run (xetex.web:13899): the text in UTF-16 code units,
+    /// then the same width/positions/glyph ids 'set_glyphs' carries.
+    SetTextAndGlyphs {
+        text: Vec<u16>,
+        width: i32,
+        glyphs: Vec<(i32, i32, u16)>,
     },
     Post {
         last_bop: i32,
@@ -112,6 +143,7 @@ enum Op {
     },
     PostPost {
         post: i32,
+        id: u8,
     },
     Xxx {
         bytes: Vec<u8>,
@@ -296,7 +328,12 @@ impl<'a> Reader<'a> {
                     register: Some('z'),
                 }
             }
-            171..=234 => Op::FntNum(code - 171),
+            171..=234 => Op::FntNum(u32::from(code - 171)),
+            235..=238 => {
+                // fnt1..fnt4: the operand is one to four bytes (tex.web:11848).
+                let width = usize::from(code - 234);
+                Op::FntNum(u32::try_from(self.unsigned(width)).expect("a font number"))
+            }
             239..=242 => {
                 let width = usize::from(code - 238);
                 let n = usize::try_from(self.unsigned(width)).expect("a special length");
@@ -306,7 +343,7 @@ impl<'a> Reader<'a> {
             }
             243..=246 => {
                 let width = usize::from(code - 242);
-                let id = u8::try_from(self.unsigned(width)).expect("a font number");
+                let id = u32::try_from(self.unsigned(width)).expect("a font number");
                 let _checksum = self.signed(4);
                 let _scale = self.signed(4);
                 let _design = self.signed(4);
@@ -342,9 +379,71 @@ impl<'a> Reader<'a> {
                     pages: self.signed(2),
                 }
             }
-            249 => Op::PostPost {
-                post: self.signed(4),
-            },
+            249 => {
+                let post = self.signed(4);
+                Op::PostPost {
+                    post,
+                    id: self.byte(),
+                }
+            }
+            252 => {
+                // define_native_font: k[4] s[4] flags[2] l[1] n[l] i[4]
+                // (xetex.web:13890).  None of the optional trailing fields is
+                // set in a prelum file.
+                let id = u32::try_from(self.unsigned(4)).expect("a font number");
+                let size = self.signed(4);
+                let flags = u16::try_from(self.unsigned(2)).expect("flags");
+                let length = usize::from(self.byte());
+                let name = self.string(length);
+                let index = u32::try_from(self.unsigned(4)).expect("a face index");
+                Op::NativeFntDef {
+                    id,
+                    size,
+                    flags,
+                    name,
+                    index,
+                }
+            }
+            253 => {
+                // set_glyphs: w[4] k[2] xy[8k] g[2k] (xetex.web:13897).
+                let width = self.signed(4);
+                let count = usize::try_from(self.unsigned(2)).expect("a glyph count");
+                let mut xy = Vec::with_capacity(count);
+                for _ in 0..count {
+                    xy.push((self.signed(4), self.signed(4)));
+                }
+                let mut glyphs = Vec::with_capacity(count);
+                for (x, y) in xy {
+                    let glyph = u16::try_from(self.unsigned(2)).expect("a glyph id");
+                    glyphs.push((x, y, glyph));
+                }
+                Op::SetGlyphs { width, glyphs }
+            }
+            254 => {
+                // set_text_and_glyphs: l[2] t[2l] w[4] k[2] xy[8k] g[2k]
+                // (xetex.web:13899).
+                let length = usize::try_from(self.unsigned(2)).expect("a text length");
+                let mut text = Vec::with_capacity(length);
+                for _ in 0..length {
+                    text.push(u16::try_from(self.unsigned(2)).expect("a UTF-16 unit"));
+                }
+                let width = self.signed(4);
+                let count = usize::try_from(self.unsigned(2)).expect("a glyph count");
+                let mut xy = Vec::with_capacity(count);
+                for _ in 0..count {
+                    xy.push((self.signed(4), self.signed(4)));
+                }
+                let mut glyphs = Vec::with_capacity(count);
+                for (x, y) in xy {
+                    let glyph = u16::try_from(self.unsigned(2)).expect("a glyph id");
+                    glyphs.push((x, y, glyph));
+                }
+                Op::SetTextAndGlyphs {
+                    text,
+                    width,
+                    glyphs,
+                }
+            }
             other => panic!("unknown opcode {other} at byte {at}"),
         };
         Some((at, op))
@@ -390,7 +489,7 @@ fn shape(bytes: &[u8]) -> Vec<Op> {
                 depth,
                 pages,
             },
-            Op::PostPost { .. } => Op::PostPost { post: 0 },
+            Op::PostPost { id, .. } => Op::PostPost { post: 0, id },
             other => other,
         })
         .collect()
@@ -533,7 +632,7 @@ fn rule_success_a_character_is_set_where_the_cursor_is() {
                 id: 0,
                 name: "cmr10".to_string()
             },
-            Op::PostPost { post: 0 },
+            Op::PostPost { post: 0, id: 2 },
         ]
     );
 }
@@ -1067,7 +1166,7 @@ fn rule_success_the_postamble_names_the_last_page() {
         .find(|(_, op)| matches!(op, Op::PostPost { .. }))
         .expect("a post_post");
     match post_post.1 {
-        Op::PostPost { post: at } => {
+        Op::PostPost { post: at, .. } => {
             assert_eq!(at, i32::try_from(*post_at).expect("an offset"));
         }
         _ => unreachable!(),
@@ -1155,3 +1254,305 @@ fn a_tag_changes_no_dvi_bytes() {
     };
     assert_eq!(build(true), build(false), "a tag is not output");
 }
+// ------------------------------------------------------------------- xdv
+
+/// A font table that answers for any id below 300, so that a page can use
+/// more fonts than one byte can number.
+struct ManyFonts;
+
+impl FontTable for ManyFonts {
+    fn def(&self, font: u16) -> Option<FontDef> {
+        (font < 300).then(|| FontDef {
+            name: format!("f{font}").into_bytes(),
+            area: Vec::new(),
+            checksum: 0x4bf1_6079,
+            scale: 655_360,
+            design: 655_360,
+        })
+    }
+}
+
+#[test]
+fn xdv_success_the_preamble_id_is_seven() {
+    // XeTeX sets the format byte to 7 in both pre and post_post
+    // (xetex.web:13964, 14614, 15313); TeX82's 2 would make a reader take
+    // set_glyphs for something else.
+    let bytes = job_xdv(Vec::new());
+    assert_eq!(bytes[0], 247, "the file starts with pre");
+    assert_eq!(bytes[1], 7, "the XDV format id");
+    match ops(&bytes).last().map(|(_, op)| op) {
+        Some(Op::PostPost { id, .. }) => assert_eq!(*id, 7, "post_post repeats the id"),
+        other => panic!("no post_post: {other:?}"),
+    }
+}
+
+#[test]
+fn xdv_success_a_font_is_a_native_definition() {
+    // define_native_font k[4] s[4] flags[2] l[1] n[l] i[4]
+    // (xetex.web:13890).  The size is the DVI scaled-point size: both are
+    // points times 65536.
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![glyph(0, 65, 100)])])]);
+    assert!(
+        codes(&bytes).contains(&Op::NativeFntDef {
+            id: 0,
+            size: 655_360,
+            flags: 0,
+            name: "cmr10".to_string(),
+            index: 0,
+        }),
+        "the definition names the file, not a TFM: {:?}",
+        codes(&bytes)
+    );
+    assert!(
+        !codes(&bytes)
+            .iter()
+            .any(|op| matches!(op, Op::FntDef { .. })),
+        "XDV draws with native fonts, so it writes no fnt_def"
+    );
+}
+
+#[test]
+fn xdv_success_a_glyph_id_is_sixteen_bits() {
+    // A glyph id is 16 bits: set_glyphs writes g[2k] (xetex.web:13897).
+    // DVI's set1 would truncate 0x1234 to 0x34.
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![glyph(0, 0x1234, 100)])])]);
+    assert!(
+        codes(&bytes).contains(&Op::SetGlyphs {
+            width: 100,
+            glyphs: vec![(0, 0, 0x1234)],
+        }),
+        "one glyph of id 0x1234: {:?}",
+        codes(&bytes)
+    );
+    assert!(
+        !codes(&bytes).iter().any(|op| matches!(op, Op::Set { .. })),
+        "a native glyph is not a DVI character"
+    );
+}
+
+#[test]
+fn xdv_success_every_glyph_is_a_glyph_run() {
+    // A glyph id below 128 is still a glyph id, not the DVI character 64; it
+    // goes through set_glyphs like any other.
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![glyph(0, 65, 100)])])]);
+    assert!(codes(&bytes).contains(&Op::SetGlyphs {
+        width: 100,
+        glyphs: vec![(0, 0, 65)],
+    }));
+}
+
+#[test]
+fn xdv_success_a_shaped_run_is_text_then_glyphs() {
+    // set_text_and_glyphs: l[2] t[2l] w[4] k[2] xy[8k] g[2k]
+    // (xetex.web:13899).  The glyph positions are absolute from the start of
+    // the run, and y is negative upwards, so an upward offset of 3 is -3 in
+    // the node and 3 in the file.
+    let glyphs = vec![ShapedGlyph {
+        glyph: 0x1234,
+        advance: 100,
+        x_offset: 5,
+        y_offset: -3,
+        cluster: 0,
+    }];
+    let word = Node::word(
+        0,
+        vec![u32::from('f'), u32::from('i')],
+        glyphs,
+        Dimensions::new(100, 70, 10),
+        false,
+    );
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![word])])]);
+    assert!(
+        codes(&bytes).contains(&Op::SetTextAndGlyphs {
+            text: vec![u32::from('f') as u16, u32::from('i') as u16],
+            width: 100,
+            glyphs: vec![(5, 3, 0x1234)],
+        }),
+        "the text and the glyph run: {:?}",
+        codes(&bytes)
+    );
+    assert!(
+        !codes(&bytes)
+            .iter()
+            .any(|op| matches!(op, Op::SetGlyphs { .. })),
+        "a shaped run is not a plain set_glyphs"
+    );
+}
+
+#[test]
+fn xdv_success_a_shaped_run_writes_utf16() {
+    // A scalar above the BMP is two UTF-16 code units, which is what
+    // 't[2l]' holds (xetex.web:13899).
+    let glyphs = vec![ShapedGlyph {
+        glyph: 27,
+        advance: 50,
+        ..ShapedGlyph::default()
+    }];
+    let word = Node::word(
+        0,
+        vec![0x1F600],
+        glyphs,
+        Dimensions::new(50, 0, 0),
+        false,
+    );
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![word])])]);
+    assert!(
+        codes(&bytes).contains(&Op::SetTextAndGlyphs {
+            text: vec![0xD83D, 0xDE00],
+            width: 50,
+            glyphs: vec![(0, 0, 27)],
+        }),
+        "a surrogate pair: {:?}",
+        codes(&bytes)
+    );
+}
+
+#[test]
+fn xdv_success_a_shaped_run_advances_the_cursor() {
+    // A word takes its width, like a glyph branch does, so the next node is
+    // placed after it.
+    let first = Node::word(
+        0,
+        vec![u32::from('f')],
+        vec![ShapedGlyph {
+            glyph: 1,
+            advance: 100,
+            ..ShapedGlyph::default()
+        }],
+        Dimensions::new(100, 10, 0),
+        false,
+    );
+    let second = Node::word(
+        0,
+        vec![u32::from('i')],
+        vec![ShapedGlyph {
+            glyph: 2,
+            advance: 70,
+            ..ShapedGlyph::default()
+        }],
+        Dimensions::new(70, 10, 0),
+        false,
+    );
+    let bytes = job_xdv(vec![page(vec![natural_hbox(vec![
+        first,
+        Node::kern(50),
+        second,
+    ])])]);
+    let max_h = codes(&bytes).into_iter().find_map(|op| match op {
+        Op::Post { max_h, .. } => Some(max_h),
+        _ => None,
+    });
+    assert_eq!(max_h, Some(220), "100 + 50 + 70");
+}
+
+/// The font numbers a page defines before its postamble, in order.
+fn numbered(bytes: &[u8]) -> Vec<u32> {
+    let post = ops(bytes)
+        .into_iter()
+        .position(|(_, op)| matches!(op, Op::Post { .. }))
+        .expect("a postamble");
+    ops(bytes)[..post]
+        .iter()
+        .filter_map(|(_, op)| match op {
+            Op::FntDef { id, .. } | Op::NativeFntDef { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A page that uses fonts 0 through 299, one glyph each.
+fn many_font_page() -> Vec<VList> {
+    let list = (0..300).map(|font| glyph(font, 65, 0)).collect();
+    vec![page(vec![natural_hbox(list)])]
+}
+
+#[test]
+fn rule_success_a_font_number_above_255_is_not_a_collision() {
+    // DVI has fnt2..fnt4 and fnt_def2..fnt_def4 (tex.web:11848-11855).  The
+    // writer used to cast the number to u8, so the 257th font silently got
+    // number 0; 300 fonts must number 0..299.
+    let bytes = job_as(DviFormat::Dvi, many_font_page(), &ManyFonts);
+    assert_eq!(numbered(&bytes), (0..300).collect::<Vec<u32>>());
+    let ops = ops(&bytes);
+    let (at, _) = ops
+        .iter()
+        .find(|(_, op)| *op == Op::FntNum(256))
+        .expect("font 256 is selected");
+    assert_eq!(bytes[*at], 236, "fnt2 carries a two-byte font number");
+}
+
+#[test]
+fn xdv_success_a_font_number_above_255_is_not_a_collision() {
+    let bytes = job_as(DviFormat::Xdv, many_font_page(), &ManyFonts);
+    assert_eq!(numbered(&bytes), (0..300).collect::<Vec<u32>>());
+    assert!(codes(&bytes)
+        .iter()
+        .any(|op| matches!(op, Op::NativeFntDef { id: 256, .. })));
+}
+
+#[test]
+fn xdv_success_xdvipdfmx_accepts_the_file() {
+    use std::process::Command;
+
+    // The one end-to-end check: a real OpenType file, our XDV, and the
+    // program that turns XDV into PDF.  If either is absent, there is
+    // nothing to check; the byte tests above still hold.
+    let otf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../refs/engines/texlive-source/texk/dvisvgm/dvisvgm-src/tests/data/lmmono12-regular.otf");
+    if !otf.is_file() || Command::new("xdvipdfmx").arg("-v").output().is_err() {
+        return;
+    }
+    let otf = otf.canonicalize().expect("the font path");
+
+    struct OneFont {
+        name: Vec<u8>,
+    }
+    impl FontTable for OneFont {
+        fn def(&self, _font: u16) -> Option<FontDef> {
+            Some(FontDef {
+                name: self.name.clone(),
+                area: Vec::new(),
+                checksum: 0,
+                scale: 655_360,
+                design: 655_360,
+            })
+        }
+    }
+
+    let pages = vec![page(vec![natural_hbox(vec![glyph(0, 65, 655_360)])])];
+    let bytes = job_as(DviFormat::Xdv, pages, &OneFont {
+        name: otf.to_string_lossy().into_owned().into_bytes(),
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "prelum-xdv-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("a temporary directory");
+    let xdv = dir.join("test.xdv");
+    let pdf = dir.join("test.pdf");
+    std::fs::write(&xdv, &bytes).expect("the XDV");
+    let output = Command::new("xdvipdfmx")
+        .arg("-q")
+        .arg("-o")
+        .arg(&pdf)
+        .arg(&xdv)
+        .output()
+        .expect("xdvipdfmx");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let produced = std::fs::read(&pdf).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "xdvipdfmx rejected the file: {stderr}"
+    );
+    assert!(
+        produced.starts_with(b"%PDF"),
+        "xdvipdfmx wrote no PDF: {stderr}"
+    );
+}
+

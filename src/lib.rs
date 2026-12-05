@@ -21,6 +21,12 @@
 //! file is as short as pdftex's, and why a box that draws nothing leaves no
 //! `push`/`pop` pair behind (tex.web:11965).
 //!
+//! There is a second encoding.  XDV is the same file with an id byte of 7,
+//! native font definitions in place of fnt_def, and 'set_glyphs' in place of
+//! the character opcodes (xetex.web:13890-13933): 'write_as' chooses it, and
+//! 'write' is the DVI case.  XDV is what a 16-bit glyph id needs, because
+//! 'set1' has room for one byte.
+//!
 //! What is not, in the writer: pdftex's font numbers, which come from the
 //! format while a fresh writer numbers fonts in order of first use, so the
 //! two files cannot be compared byte for byte; colour, images and links,
@@ -32,7 +38,8 @@ pub use read::{first_divergence, read, Divergence, Document, Item, Metrics, Page
 
 use prelum_box::{is_running, Dimensions, GlueSetting, LeaderKind, Leaders, Node, Running, Scaled};
 
-/// A font as the DVI file records it (fnt_def, tex.web:11980).
+/// A font as a DVI-family file records it: fnt_def in DVI (tex.web:11980),
+/// define_native_font in XDV (xetex.web:13890).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontDef {
     /// The file name, such as `cmr10`.
@@ -76,7 +83,30 @@ const FNT_DEF1: u8 = 243;
 const PRE: u8 = 247;
 const POST: u8 = 248;
 const POST_POST: u8 = 249;
-const ID_BYTE: u8 = 2;
+
+/// The XDV additions (xetex.web:13931-13933).  'set_glyphs' carries a 16-bit
+/// glyph id where DVI's 'set1' has room for one byte; 'define_native_font'
+/// names the font file instead of a TFM, and its font number is four bytes.
+const DEFINE_NATIVE_FONT: u8 = 252;
+const SET_GLYPHS: u8 = 253;
+const SET_TEXT_AND_GLYPHS: u8 = 254;
+
+/// The preamble's format id: TeX82 writes 2, XeTeX 7 (xetex.web:13953).
+const DVI_ID: u8 = 2;
+const XDV_ID: u8 = 7;
+
+/// Which of the two DVI-family encodings to write.
+///
+/// The opcodes up to 251 are the same; XDV adds native font definitions and
+/// 16-bit glyph runs (xetex.web:13890-13933).  A file's id byte tells a reader
+/// which one it is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DviFormat {
+    /// TeX82 DVI: TFM fonts, 8-bit characters.
+    Dvi,
+    /// XeTeX XDV: native fonts, 16-bit glyph ids.
+    Xdv,
+}
 
 /// The distance from a `down`/`right` opcode to the matching `y`/`z` (or
 /// `w`/`x`) opcode.  The command codes have convenient arithmetic
@@ -132,7 +162,23 @@ pub fn write(
     comment: &[u8],
     counts: &[[i32; 10]],
 ) -> Vec<u8> {
-    let mut w = Writer::new(fonts);
+    write_as(DviFormat::Dvi, pages, fonts, comment, counts)
+}
+
+/// Write the shipped pages as DVI or XDV.
+///
+/// XDV differs in three places: the preamble's id byte, the native font
+/// definitions, and the glyph runs (xetex.web:13890-13933).  Everything else
+/// -- bop, rules, movements, specials, postamble -- is the same file.
+#[must_use]
+pub fn write_as(
+    format: DviFormat,
+    pages: &[Node],
+    fonts: &dyn FontTable,
+    comment: &[u8],
+    counts: &[[i32; 10]],
+) -> Vec<u8> {
+    let mut w = Writer::new(fonts, format);
     w.preamble(comment);
     let zero = [0i32; 10];
     for (index, page) in pages.iter().enumerate() {
@@ -157,10 +203,15 @@ struct Movement {
 struct Writer<'a> {
     out: Vec<u8>,
     fonts: &'a dyn FontTable,
-    /// Which DVI font number each font id got, in order of first use.
-    numbers: Vec<Option<u8>>,
+    /// Which DVI-family format is being written.
+    format: DviFormat,
+    /// Which font number each font id got, in order of first use.  DVI's
+    /// fnt_def1 has one byte and XDV's native definition four, but both are
+    /// read from this one table, so a file with more than 256 fonts numbers
+    /// past 255 instead of wrapping (the bug that used to be here).
+    numbers: Vec<Option<u32>>,
     /// The font the file currently selects.
-    current: Option<u8>,
+    current: Option<u32>,
     /// Where TeX's model has the reference point.
     cur_h: Scaled,
     cur_v: Scaled,
@@ -191,10 +242,11 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(fonts: &'a dyn FontTable) -> Writer<'a> {
+    fn new(fonts: &'a dyn FontTable, format: DviFormat) -> Writer<'a> {
         Writer {
             out: Vec::new(),
             fonts,
+            format,
             numbers: Vec::new(),
             current: None,
             cur_h: 0,
@@ -217,7 +269,10 @@ impl<'a> Writer<'a> {
 
     fn preamble(&mut self, comment: &[u8]) {
         self.byte(PRE);
-        self.byte(ID_BYTE);
+        self.byte(match self.format {
+            DviFormat::Dvi => DVI_ID,
+            DviFormat::Xdv => XDV_ID,
+        });
         self.four(NUM);
         self.four(DEN);
         self.four(MAG);
@@ -291,7 +346,10 @@ impl<'a> Writer<'a> {
         // post_post, then padding to a multiple of four bytes (tex.web:12730).
         self.byte(POST_POST);
         self.four(post_at);
-        self.byte(ID_BYTE);
+        self.byte(match self.format {
+            DviFormat::Dvi => DVI_ID,
+            DviFormat::Xdv => XDV_ID,
+        });
         // At least four signature bytes, then pad to a multiple of four
         // (tex.web:12750).
         self.bytes(&[223; 4]);
@@ -329,6 +387,14 @@ impl<'a> Writer<'a> {
                     self.synch_v();
                     self.select(l.font);
                     self.character(l.ch, l.dims.width);
+                    self.dvi_h = self.cur_h;
+                }
+                Node::Word(w) => {
+                    self.synch_h();
+                    self.synch_v();
+                    self.select(w.font);
+                    self.native_word(w);
+                    self.cur_h = self.cur_h.saturating_add(w.dims.width);
                     self.dvi_h = self.cur_h;
                 }
                 Node::HList(b) => {
@@ -418,6 +484,7 @@ impl<'a> Writer<'a> {
                 Node::Penalty(_)
                 | Node::Glyph(_)
                 | Node::Ligature(_)
+                | Node::Word(_)
                 | Node::Discretionary(_)
                 | Node::Ins(_)
                 | Node::Mark(_)
@@ -913,14 +980,67 @@ impl<'a> Writer<'a> {
     /// Set one character and advance the reference point by its width: the
     /// viewer does the same, so the next movement has to be measured from
     /// where the character left it (tex.web:11840).
+    ///
+    /// XDV sets glyphs, not characters: 'set_glyphs w[4] k[2] xy[8k] g[2k]'
+    /// (xetex.web:13897) carries a 16-bit glyph id that 'set1' cannot.  A run
+    /// of one glyph is what a 'Glyph' node is; XeTeX writes the same command
+    /// for a 'glyph_node' (xetex.web:30245-30253).
     fn character(&mut self, ch: u32, width: Scaled) {
-        if ch < 128 {
-            self.byte(ch as u8);
-        } else {
-            self.byte(SET1);
-            self.byte((ch & 0xff) as u8);
+        match self.format {
+            DviFormat::Dvi => {
+                if ch < 128 {
+                    self.byte(ch as u8);
+                } else {
+                    self.byte(SET1);
+                    self.byte((ch & 0xff) as u8);
+                }
+            }
+            DviFormat::Xdv => {
+                self.byte(SET_GLYPHS);
+                self.four(width);
+                self.two_unsigned(1);
+                self.four(0); // x-offset, a 16.16 fixed point
+                self.four(0); // y-offset
+                self.bytes(&((ch as u16).to_be_bytes()));
+            }
         }
         self.cur_h = self.cur_h.saturating_add(width);
+    }
+
+    /// A shaped run: 'set_text_and_glyphs' (xetex.web:13899), the Unicode
+    /// text then the positioned glyphs.
+    ///
+    /// The positions are absolute from the start of the run, in 16.16 points,
+    /// and y is negative upwards.  A DVI-family
+    /// reader that only knows 'set_glyphs' still draws the run; the text is
+    /// what lets a converter keep the document's characters.
+    fn native_word(&mut self, word: &prelum_box::Word) {
+        self.byte(SET_TEXT_AND_GLYPHS);
+        let mut units: Vec<u16> = Vec::with_capacity(word.chars.len());
+        for &code in &word.chars {
+            let character = char::from_u32(code).unwrap_or('\u{FFFD}');
+            let mut pair = [0u16; 2];
+            units.extend_from_slice(character.encode_utf16(&mut pair));
+        }
+        let text = units.len().min(usize::from(u16::MAX));
+        self.two_unsigned(text as u16);
+        for unit in &units[..text] {
+            self.two_unsigned(*unit);
+        }
+        self.four(word.dims.width);
+        let count = word.glyphs.len().min(usize::from(u16::MAX));
+        self.two_unsigned(count as u16);
+        let mut pen: i64 = 0;
+        for glyph in &word.glyphs[..count] {
+            let x = prelum_box::clamp(pen.saturating_add(i64::from(glyph.x_offset)));
+            let y = prelum_box::clamp(-i64::from(glyph.y_offset));
+            self.four(x);
+            self.four(y);
+            pen = pen.saturating_add(i64::from(glyph.advance));
+        }
+        for glyph in &word.glyphs[..count] {
+            self.bytes(&glyph.glyph.to_be_bytes());
+        }
     }
 
     fn select(&mut self, font: u16) {
@@ -929,16 +1049,22 @@ impl<'a> Writer<'a> {
             return;
         }
         if n < 64 {
-            self.byte(FNT_NUM_0 + n);
+            self.byte(FNT_NUM_0 + n as u8);
         } else {
-            self.byte(FNT1);
-            self.byte(n);
+            let width = operand_width(n);
+            self.byte(FNT1 + width - 1);
+            self.write_operand(n, width);
         }
         self.current = Some(n);
     }
 
-    /// The DVI number of a font, defining it the first time it is used.
-    fn number(&mut self, font: u16) -> u8 {
+    /// The DVI font number of a font, defining it the first time it is used.
+    ///
+    /// The number grows with the number of distinct fonts, not with the font
+    /// id, so a document with more than 256 fonts gets numbers past 255.  Both
+    /// formats can carry them: DVI has fnt2..fnt4 and fnt_def2..fnt_def4
+    /// (tex.web:11848-11855), XDV has four bytes in 'define_native_font'.
+    fn number(&mut self, font: u16) -> u32 {
         let at = usize::from(font);
         if self.numbers.len() <= at {
             self.numbers.resize(at + 1, None);
@@ -946,28 +1072,53 @@ impl<'a> Writer<'a> {
         if let Some(n) = self.numbers[at] {
             return n;
         }
-        let n = u8::try_from(self.numbers.iter().flatten().count()).unwrap_or(0);
+        let n = u32::try_from(self.numbers.iter().flatten().count()).unwrap_or(0);
         self.numbers[at] = Some(n);
         self.define(font);
         n
     }
 
-    /// The fnt_def of a font this file has numbered, if it has metrics.
+    /// The definition of a font this file has numbered, if it has metrics.
+    ///
+    /// DVI writes fnt_def1..4.  XDV writes 'define_native_font'
+    /// (xetex.web:13890): k[4] font number, s[4] size, flags[2], l[1] name,
+    /// n[l] name, i[4] face index.  The size is Fixed, in points times
+    /// 65536, which is the same number as DVI's scaled-point size, so
+    /// 'def.scale' is written unchanged (XeTeX_ext.c:1630, 2318).
     fn define(&mut self, font: u16) {
         let n = match self.numbers.get(usize::from(font)).copied().flatten() {
             Some(n) => n,
             None => return,
         };
-        if let Some(def) = self.fonts.def(font) {
-            self.byte(FNT_DEF1);
-            self.byte(n);
-            self.four(def.checksum as i32);
-            self.four(def.scale);
-            self.four(def.design);
-            self.byte(u8::try_from(def.area.len()).unwrap_or(0));
-            self.byte(u8::try_from(def.name.len()).unwrap_or(0));
-            self.bytes(&def.area);
-            self.bytes(&def.name);
+        let Some(def) = self.fonts.def(font) else {
+            return;
+        };
+        match self.format {
+            DviFormat::Dvi => {
+                let width = operand_width(n);
+                self.byte(FNT_DEF1 + width - 1);
+                self.write_operand(n, width);
+                self.four(def.checksum as i32);
+                self.four(def.scale);
+                self.four(def.design);
+                self.byte(u8::try_from(def.area.len()).unwrap_or(0));
+                self.byte(u8::try_from(def.name.len()).unwrap_or(0));
+                self.bytes(&def.area);
+                self.bytes(&def.name);
+            }
+            DviFormat::Xdv => {
+                self.byte(DEFINE_NATIVE_FONT);
+                self.four(n as i32);
+                self.four(def.scale);
+                // No vertical, colour, extend, slant or embolden: a prelum
+                // glyph is a plain glyph of the font at its stated size.
+                self.two_unsigned(0);
+                let length = def.name.len().min(255);
+                self.byte(length as u8);
+                self.bytes(&def.name[..length]);
+                // Face zero of the file; a collection would need an index.
+                self.four(0);
+            }
         }
     }
 
@@ -1001,6 +1152,32 @@ impl<'a> Writer<'a> {
 
     fn two(&mut self, v: i32) {
         self.bytes(&(v as i16).to_be_bytes());
+    }
+
+    fn two_unsigned(&mut self, v: u16) {
+        self.bytes(&v.to_be_bytes());
+    }
+
+    /// The narrowest byte count that holds a font number, in the order the
+    /// font opcodes use (tex.web:11848).
+    fn write_operand(&mut self, n: u32, width: u8) {
+        for i in (0..width).rev() {
+            self.byte(((n >> (8 * u32::from(i))) & 0xff) as u8);
+        }
+    }
+}
+
+/// The narrowest operand width for a font number: one byte below 256, then
+/// two, three, four (tex.web:11848-11855; xetex.web:13863-13875).
+fn operand_width(n: u32) -> u8 {
+    if n < 0x100 {
+        1
+    } else if n < 0x1_0000 {
+        2
+    } else if n < 0x100_0000 {
+        3
+    } else {
+        4
     }
 }
 
