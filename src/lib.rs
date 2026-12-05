@@ -363,7 +363,8 @@ impl<'a> Writer<'a> {
                 | Node::Mark(_)
                 | Node::Write(_)
                 | Node::Adjust(_)
-                | Node::SavePos => {}
+                | Node::SavePos
+                | Node::Tag(_) => {}
             }
         }
         self.prune_movements(save_loc);
@@ -423,6 +424,7 @@ impl<'a> Writer<'a> {
                 | Node::Write(_)
                 | Node::Adjust(_)
                 | Node::SavePos
+                | Node::Tag(_)
                 | Node::Math(_) => {}
             }
         }

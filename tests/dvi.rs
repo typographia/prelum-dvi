@@ -1141,3 +1141,17 @@ fn rule_success_a_math_boundary_moves_the_cursor() {
         2
     );
 }
+
+#[test]
+fn a_tag_changes_no_dvi_bytes() {
+    // A host tag is a marker for the host's own list: it is not written.
+    let build = |tagged: bool| {
+        let mut list = vec![glyph(0, u32::from(b'a'), 5 * 65_536)];
+        if tagged {
+            list.push(Node::Tag(9));
+        }
+        list.push(glyph(0, u32::from(b'b'), 5 * 65_536));
+        job(vec![page(vec![natural_hbox(list)])])
+    };
+    assert_eq!(build(true), build(false), "a tag is not output");
+}
