@@ -52,6 +52,12 @@ pub struct FontDef {
     pub scale: i32,
     /// The design size, in DVI units.
     pub design: i32,
+    /// How far each glyph is moved right inside its box (a letterspaced
+    /// font's half-space), in scaled points; zero for an ordinary font.
+    pub letterspace_shift: Scaled,
+    /// How much wider each glyph is than its metric file says, in scaled
+    /// points; zero for an ordinary font.
+    pub letterspace_delta: Scaled,
 }
 
 /// Where the writer gets the fonts a page names.
@@ -188,6 +194,26 @@ pub fn write_as(
     w.out
 }
 
+/// The same as [`write_as`], with the unmatched direction-directive counts
+/// the walk met (e-TeX's `\endL or \endR problem` report, `etex.ch:3979`).
+#[must_use]
+pub fn write_as_with_problems(
+    format: DviFormat,
+    pages: &[Node],
+    fonts: &dyn FontTable,
+    comment: &[u8],
+    counts: &[[i32; 10]],
+) -> (Vec<u8>, prelum_box::direction::LrProblems) {
+    let mut w = Writer::new(fonts, format);
+    w.preamble(comment);
+    let zero = [0i32; 10];
+    for (index, page) in pages.iter().enumerate() {
+        w.page(page, counts.get(index).unwrap_or(&zero));
+    }
+    w.postamble();
+    (w.out, w.problems)
+}
+
 /// One entry in the down or right stack (tex.web:12050).
 #[derive(Clone, Copy)]
 struct Movement {
@@ -239,6 +265,11 @@ struct Writer<'a> {
     last_bop: i32,
     /// How many pages were written.
     page_count: i32,
+    /// Unmatched direction directives met while writing the pages.
+    problems: prelum_box::direction::LrProblems,
+    /// The letterspace amounts of each source font id: `None` until the
+    /// table is asked, `Some(None)` for an ordinary font.
+    spacing: Vec<Option<Option<(Scaled, Scaled)>>>,
 }
 
 impl<'a> Writer<'a> {
@@ -264,6 +295,8 @@ impl<'a> Writer<'a> {
             max_h: 0,
             last_bop: -1,
             page_count: 0,
+            problems: prelum_box::direction::LrProblems::default(),
+            spacing: Vec::new(),
         }
     }
 
@@ -362,6 +395,71 @@ impl<'a> Writer<'a> {
 
     /// `hlist_out` (tex.web:12330): set the box's nodes along one baseline.
     fn hlist_out(&mut self, list: &[Node], setting: GlueSetting, dims: Dimensions) {
+        let Some(placement) = prelum_box::direction::place(list, setting, self.cur_h, dims)
+        else {
+            self.hlist_out_flat(list, setting, dims);
+            return;
+        };
+        self.problems.add(placement.problems);
+        self.cur_s += 1;
+        if self.cur_s > 0 {
+            self.byte(PUSH);
+        }
+        let save_loc = self.out.len();
+        self.max_push = self.max_push.max(self.cur_s);
+        let base_line = self.cur_v;
+        let left_edge = self.cur_h;
+        for (index, node) in list.iter().enumerate() {
+            self.cur_h = placement.xs[index];
+            let advance = placement.advances[index];
+            match node {
+                Node::Glyph(g) => self.glyph_in_hlist(g.font, g.ch, g.dims.width),
+                Node::Ligature(l) => self.glyph_in_hlist(l.font, l.ch, l.dims.width),
+                Node::Word(w) => {
+                    self.synch_h();
+                    self.synch_v();
+                    self.select(w.font);
+                    self.native_word(w);
+                    self.cur_h = self.cur_h.saturating_add(w.dims.width);
+                    self.dvi_h = self.cur_h;
+                }
+                Node::HList(b) => {
+                    self.box_in_hlist(&b.list, b.dims, b.shift, b.setting, false, base_line);
+                }
+                Node::VList(b) => {
+                    self.box_in_hlist(&b.list, b.dims, b.shift, b.setting, true, base_line);
+                }
+                Node::Rule(r) => {
+                    let rule = prelum_box::resolve_rule(r.dims, dims);
+                    self.rule_in_hlist(rule, base_line);
+                }
+                Node::Special(s) => self.special(&s.text),
+                Node::Leaders(l) => {
+                    self.leaders_in_hlist(l, advance, dims, base_line, left_edge);
+                }
+                Node::Glue(_)
+                | Node::Kern(_)
+                | Node::Math(_)
+                | Node::Penalty(_)
+                | Node::Discretionary(_)
+                | Node::Ins(_)
+                | Node::Mark(_)
+                | Node::Write(_)
+                | Node::Adjust(_)
+                | Node::SavePos
+                | Node::Tag(_)
+                | Node::Dir(_) => {}
+            }
+        }
+        self.prune_movements(save_loc);
+        if self.cur_s > 0 {
+            self.dvi_pop(save_loc);
+        }
+        self.cur_s -= 1;
+        self.cur_h = left_edge.saturating_add(dims.width);
+    }
+
+    fn hlist_out_flat(&mut self, list: &[Node], setting: GlueSetting, dims: Dimensions) {
         self.cur_s += 1;
         if self.cur_s > 0 {
             self.byte(PUSH);
@@ -375,20 +473,8 @@ impl<'a> Writer<'a> {
         let mut running = Running::default();
         for node in list {
             match node {
-                Node::Glyph(g) => {
-                    self.synch_h();
-                    self.synch_v();
-                    self.select(g.font);
-                    self.character(g.ch, g.dims.width);
-                    self.dvi_h = self.cur_h;
-                }
-                Node::Ligature(l) => {
-                    self.synch_h();
-                    self.synch_v();
-                    self.select(l.font);
-                    self.character(l.ch, l.dims.width);
-                    self.dvi_h = self.cur_h;
-                }
+                Node::Glyph(g) => self.glyph_in_hlist(g.font, g.ch, g.dims.width),
+                Node::Ligature(l) => self.glyph_in_hlist(l.font, l.ch, l.dims.width),
                 Node::Word(w) => {
                     self.synch_h();
                     self.synch_v();
@@ -430,7 +516,10 @@ impl<'a> Writer<'a> {
                 | Node::Write(_)
                 | Node::Adjust(_)
                 | Node::SavePos
-                | Node::Tag(_) => {}
+                | Node::Tag(_)
+                // A direction directive writes nothing of its own: the
+                // direction-aware walk around this one decides the order.
+                | Node::Dir(_) => {}
             }
         }
         self.prune_movements(save_loc);
@@ -492,7 +581,8 @@ impl<'a> Writer<'a> {
                 | Node::Adjust(_)
                 | Node::SavePos
                 | Node::Tag(_)
-                | Node::Math(_) => {}
+                | Node::Math(_)
+                | Node::Dir(_) => {}
             }
         }
         self.prune_movements(save_loc);
@@ -564,6 +654,51 @@ impl<'a> Writer<'a> {
         self.dvi_v = save_v;
         self.cur_v = save_v.saturating_add(dims.depth);
         self.cur_h = left_edge;
+    }
+
+    /// One character at |cur_h|.  An ordinary font advances the cursor by
+    /// the character's width.  A letterspaced font's glyph is shifted right
+    /// by half its extra width and the reader's original glyph width is
+    /// kept, so the movement between glyphs carries the rest
+    /// (pdftex.web:17724-17793 emits the same packet through a virtual
+    /// font).
+    fn glyph_in_hlist(&mut self, font: u16, ch: u32, width: Scaled) {
+        if let Some((shift, delta)) = self.letterspace_of(font) {
+            let box_x = self.cur_h;
+            let original = width.saturating_sub(delta);
+            self.cur_h = box_x.saturating_add(shift);
+            self.synch_h();
+            self.synch_v();
+            self.select(font);
+            self.character(ch, original);
+            self.dvi_h = self.cur_h;
+            self.cur_h = box_x.saturating_add(width);
+        } else {
+            self.synch_h();
+            self.synch_v();
+            self.select(font);
+            self.character(ch, width);
+            self.dvi_h = self.cur_h;
+        }
+    }
+
+    /// The letterspace `(shift, delta)` of a source font, cached per id.
+    fn letterspace_of(&mut self, font: u16) -> Option<(Scaled, Scaled)> {
+        let at = usize::from(font);
+        if self.spacing.len() <= at {
+            self.spacing.resize(at + 1, None);
+        }
+        let slot = if let Some(slot) = self.spacing[at] {
+            slot
+        } else {
+            let value = self.fonts.def(font).and_then(|def| {
+                let pair = (def.letterspace_shift, def.letterspace_delta);
+                (pair.0 != 0 || pair.1 != 0).then_some(pair)
+            });
+            self.spacing[at] = Some(value);
+            value
+        };
+        slot
     }
 
     /// `@<Output a rule in an hlist@>` (tex.web:12421).

@@ -596,6 +596,8 @@ fn a_written_page_reads_back() {
                 checksum: 0x4bf1_6079,
                 scale: 655_360,
                 design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
             })
         }
     }

@@ -7,7 +7,7 @@
 use prelum_box::{
     Dimensions, Glue, HList, LeaderKind, Node, ShapedGlyph, Target, VList, MAX_DIMEN, NULL_DIMEN,
 };
-use prelum_dvi::{write, write_as, DviFormat, FontDef, FontTable};
+use prelum_dvi::{write, write_as, write_as_with_problems, DviFormat, FontDef, FontTable};
 
 /// The fonts the tests use: cmr10 as id 0 and cmtt10 as id 1.
 struct Fonts;
@@ -25,6 +25,8 @@ impl FontTable for Fonts {
             checksum: 0x4bf1_6079,
             scale: 655_360,
             design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
         })
     }
 }
@@ -1268,6 +1270,8 @@ impl FontTable for ManyFonts {
             checksum: 0x4bf1_6079,
             scale: 655_360,
             design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
         })
     }
 }
@@ -1515,6 +1519,8 @@ fn xdv_success_xdvipdfmx_accepts_the_file() {
                 checksum: 0,
                 scale: 655_360,
                 design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
             })
         }
     }
@@ -1556,3 +1562,84 @@ fn xdv_success_xdvipdfmx_accepts_the_file() {
     );
 }
 
+
+
+#[test]
+fn rule_success_a_right_to_left_run_reverses_in_dvi() {
+    use prelum_box::DirKind;
+    // The same 10pt rule, 5pt kern, 20pt rule as the scene test: the run is
+    // 35pt wide, the first rule sits at 25 and the second at 0.  `set_rule`
+    // advances the reader, so the movements are +250 to the first rule and
+    // -350 back to the second.
+    let list = vec![
+        Node::Dir(DirKind::BeginR),
+        Node::rule(100, 100, 0),
+        Node::kern(50),
+        Node::rule(200, 100, 0),
+        Node::Dir(DirKind::EndR),
+    ];
+    let bytes = job(vec![page(vec![natural_hbox(list)])]);
+    let ops = codes(&bytes);
+    assert_eq!(right_steps(&ops), vec![250, -350]);
+}
+
+#[test]
+fn rule_failure_unmatched_direction_directives_are_reported_by_dvi() {
+    use prelum_box::DirKind;
+    let pages = vec![Node::VList(page(vec![natural_hbox(vec![
+        Node::Dir(DirKind::BeginL),
+        Node::Dir(DirKind::EndL),
+        Node::Dir(DirKind::EndL),
+    ])]))];
+    let counts = vec![COUNTS];
+    let (_, problems) = write_as_with_problems(
+        DviFormat::Dvi,
+        &pages,
+        &Fonts,
+        b"prelum test",
+        &counts,
+    );
+    assert_eq!((problems.missing, problems.extra), (0, 1));
+    assert_eq!(
+        problems.report().as_deref(),
+        Some("\\endL or \\endR problem (0 missing, 1 extra)")
+    );
+}
+
+
+/// A font table whose cmr10 is letterspaced: every 110sp box has a 10sp
+/// extra width and the ink sits 5sp into it.
+struct SpacedFonts;
+
+impl FontTable for SpacedFonts {
+    fn def(&self, font: u16) -> Option<FontDef> {
+        (font == 0).then(|| FontDef {
+            name: b"cmr10".to_vec(),
+            area: Vec::new(),
+            checksum: 0x4bf1_6079,
+            scale: 655_360,
+            design: 655_360,
+            letterspace_shift: 5,
+            letterspace_delta: 10,
+        })
+    }
+}
+
+#[test]
+fn rule_success_a_letterspaced_font_shifts_and_re_advances_in_dvi() {
+    // Two 110sp boxes with a 10sp letterspace delta: the first glyph is
+    // moved 5sp right, and the second follows by the remaining 10sp after
+    // the original 100sp advance a DVI reader computes from the base font.
+    let pages: Vec<Node> = vec![Node::VList(page(vec![natural_hbox(vec![
+        glyph(0, 65, 110),
+        glyph(0, 66, 110),
+    ])]))];
+    let counts = vec![COUNTS];
+    let bytes = write_as(DviFormat::Dvi, &pages, &SpacedFonts, b"prelum test", &counts);
+    let ops = codes(&bytes);
+    assert_eq!(right_steps(&ops), vec![5, 10]);
+    assert_eq!(
+        ops.iter().filter(|op| matches!(op, Op::Set { .. })).count(),
+        2
+    );
+}

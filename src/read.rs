@@ -455,6 +455,8 @@ impl<'a> Reader<'a> {
             checksum,
             scale,
             design,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
         };
         let at = usize::from(id);
         if self.fonts.len() <= at {
