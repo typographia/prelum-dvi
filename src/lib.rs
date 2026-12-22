@@ -1171,6 +1171,20 @@ impl<'a> Writer<'a> {
     /// colour special start at the right place.  An empty special is still
     /// written, as `xxx1 0`.
     fn special(&mut self, bytes: &[u8]) {
+        if bytes.starts_with(IMAGE_PREFIX) {
+            // Images have no DVI opcode; XDV carries them as the driver's
+            // `pdf:image` special, which xdvipdfmx turns into an XObject.
+            if self.format == DviFormat::Xdv {
+                if let Some(text) = internal_image_text(bytes) {
+                    self.write_special(&text);
+                }
+            }
+            return;
+        }
+        self.write_special(bytes);
+    }
+
+    fn write_special(&mut self, bytes: &[u8]) {
         self.synch_h();
         self.synch_v();
         let n = bytes.len();
@@ -1396,3 +1410,56 @@ fn leader_box(leader: &Node) -> Option<(&[Node], Dimensions, Scaled, GlueSetting
     }
 }
 
+
+
+const IMAGE_PREFIX: &[u8] = b"\0prelum-image\0";
+
+fn read_u32_le(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let slice = bytes.get(*at..*at + 4)?;
+    *at += 4;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_i32_le(bytes: &[u8], at: &mut usize) -> Option<i32> {
+    Some(read_u32_le(bytes, at)? as i32)
+}
+
+fn scaled_pt(sp: i32) -> String {
+    let value = f64::from(sp) / 65_536.0;
+    let mut text = format!("{value:.4}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// The `pdf:image` special xdvipdfmx reads for one internal image whatsit.
+fn internal_image_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    let rest = bytes.strip_prefix(IMAGE_PREFIX)?;
+    let (&_tag, body) = rest.split_first()?;
+    let mut at = 0;
+    let width = read_i32_le(body, &mut at)?;
+    let height = read_i32_le(body, &mut at)?;
+    let depth = read_i32_le(body, &mut at)?;
+    let page = read_i32_le(body, &mut at)?;
+    let path_len = usize::try_from(read_u32_le(body, &mut at)?).ok()?;
+    let path_end = at.checked_add(path_len)?;
+    let path = body.get(at..path_end)?;
+    let path = String::from_utf8_lossy(path);
+    let height = height.saturating_add(depth);
+    Some(
+        format!(
+            "pdf:image width {}pt height {}pt page {} ({})",
+            scaled_pt(width),
+            scaled_pt(height),
+            page.max(1),
+            path
+        )
+        .into_bytes(),
+    )
+}

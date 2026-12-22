@@ -1889,3 +1889,36 @@ fn double_runs_are_byte_identical_in_dvi_and_xdv() {
         assert_eq!(first, second, "{format:?} output is deterministic");
     }
 }
+
+#[test]
+fn xdv_internal_image_becomes_a_pdf_image_special() {
+    let payload = {
+        let mut out = b"\0prelum-image\0".to_vec();
+        out.push(0);
+        out.extend_from_slice(&(10 * 65_536i32).to_le_bytes());
+        out.extend_from_slice(&(20 * 65_536i32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&2i32.to_le_bytes());
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.extend_from_slice(b"pic.png");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(b"png");
+        out
+    };
+    let page = page(vec![natural_hbox(vec![Node::special(payload.clone())])]);
+    let xdv = job_xdv(vec![page.clone()]);
+    let expected = b"pdf:image width 10pt height 20pt page 2 (pic.png)";
+    assert!(
+        xdv.windows(expected.len()).any(|window| window == expected),
+        "XDV carries the driver image special"
+    );
+    assert!(
+        !xdv.windows(payload.len()).any(|window| window == payload),
+        "the private binary payload is not written to the DVI family"
+    );
+    let dvi = job(vec![page]);
+    assert!(
+        !dvi.windows(payload.len()).any(|window| window == payload),
+        "DVI drops an image it has no opcode for"
+    );
+}
