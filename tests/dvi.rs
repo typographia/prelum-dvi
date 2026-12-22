@@ -7,12 +7,19 @@
 use prelum_box::{
     Dimensions, Glue, HList, LeaderKind, Node, ShapedGlyph, Target, VList, MAX_DIMEN, NULL_DIMEN,
 };
-use prelum_dvi::{write, write_as, write_as_with_problems, DviFormat, FontDef, FontTable};
+use prelum_dvi::{
+    write, write_as, write_as_with_parameters, write_as_with_problems, DviFormat,
+    DviParameters, FontDef, FontTable,
+};
 
 /// The fonts the tests use: cmr10 as id 0 and cmtt10 as id 1.
 struct Fonts;
 
 impl FontTable for Fonts {
+    fn native_font(&self, _font: u16) -> bool {
+        true
+    }
+
     fn def(&self, font: u16) -> Option<FontDef> {
         let name: &[u8] = match font {
             0 => b"cmr10",
@@ -550,6 +557,48 @@ fn rule_success_the_preamble_records_the_units() {
             comment: "prelum test".to_string()
         }
     );
+}
+
+#[test]
+fn rule_success_parameters_set_mag_and_page_offsets() {
+    let pages = vec![Node::VList(page(vec![Node::rule(655_360, 327_680, 0)]))];
+    let counts = vec![COUNTS];
+    let parameters = DviParameters {
+        mag: 2000,
+        h_offset: 196_608,
+        v_offset: -131_072,
+    };
+    let bytes = write_as_with_parameters(
+        DviFormat::Dvi,
+        &pages,
+        &Fonts,
+        b"prelum test",
+        &counts,
+        parameters,
+    );
+    let number = |at: usize| {
+        i32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    assert_eq!(number(10), 2000, "the preamble records the magnification");
+    let post_at = ops(&bytes)
+        .into_iter()
+        .find_map(|(at, op)| matches!(op, Op::Post { .. }).then_some(at))
+        .expect("a postamble");
+    assert_eq!(number(post_at + 13), 2000, "the postamble repeats it");
+    assert_eq!(rights(&bytes), vec![(196_608, 3)], "the page starts at hoffset");
+    assert_eq!(downs(&bytes), vec![196_608], "the rule is placed at height+voffset");
+    let post = ops(&bytes)
+        .into_iter()
+        .find_map(|(_, op)| match op {
+            Op::Post {
+                max_v,
+                max_h,
+                ..
+            } => Some((max_v, max_h)),
+            _ => None,
+        })
+        .expect("a postamble");
+    assert_eq!(post, (196_608, 655_360 + 196_608));
 }
 
 #[test]
@@ -1263,6 +1312,10 @@ fn a_tag_changes_no_dvi_bytes() {
 struct ManyFonts;
 
 impl FontTable for ManyFonts {
+    fn native_font(&self, _font: u16) -> bool {
+        true
+    }
+
     fn def(&self, font: u16) -> Option<FontDef> {
         (font < 300).then(|| FontDef {
             name: format!("f{font}").into_bytes(),
@@ -1512,6 +1565,10 @@ fn xdv_success_xdvipdfmx_accepts_the_file() {
         name: Vec<u8>,
     }
     impl FontTable for OneFont {
+        fn native_font(&self, _font: u16) -> bool {
+            true
+        }
+
         fn def(&self, _font: u16) -> Option<FontDef> {
             Some(FontDef {
                 name: self.name.clone(),
@@ -1642,4 +1699,193 @@ fn rule_success_a_letterspaced_font_shifts_and_re_advances_in_dvi() {
         ops.iter().filter(|op| matches!(op, Op::Set { .. })).count(),
         2
     );
+}
+
+
+/// A TFM font table for XDV: ordinary fonts stay on DVI fnt_def/set_char.
+struct TfmFonts;
+
+impl FontTable for TfmFonts {
+    fn def(&self, font: u16) -> Option<FontDef> {
+        (font == 0).then(|| FontDef {
+            name: b"cmr10".to_vec(),
+            area: Vec::new(),
+            checksum: 0x4bf1_6079,
+            scale: 655_360,
+            design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
+        })
+    }
+}
+
+#[test]
+fn xdv_success_a_tfm_font_uses_classic_defs_and_characters() {
+    // XeTeX writes ordinary TFM fonts in XDV as fnt_def + set_char, not as
+    // native fonts (which would make xdvipdfmx resolve glyph ids through
+    // the wrong encoding).
+    let bytes = job_as(
+        DviFormat::Xdv,
+        vec![page(vec![natural_hbox(vec![glyph(0, 72, 100)])])],
+        &TfmFonts,
+    );
+    let decoded = codes(&bytes);
+    assert!(decoded.iter().any(|op| matches!(op, Op::FntDef { id: 0, .. })));
+    assert!(!decoded
+        .iter()
+        .any(|op| matches!(op, Op::NativeFntDef { .. })));
+    assert!(decoded
+        .iter()
+        .any(|op| matches!(op, Op::Set { ch: 72, .. })));
+    assert!(!decoded
+        .iter()
+        .any(|op| matches!(op, Op::SetGlyphs { .. })));
+}
+
+struct MixedFonts;
+
+impl FontTable for MixedFonts {
+    fn def(&self, font: u16) -> Option<FontDef> {
+        let name: &[u8] = match font {
+            0 => b"cmr10",
+            1 => b"OpenType",
+            _ => return None,
+        };
+        Some(FontDef {
+            name: name.to_vec(),
+            area: Vec::new(),
+            checksum: 0x4bf1_6079,
+            scale: 655_360,
+            design: 655_360,
+            letterspace_shift: 0,
+            letterspace_delta: 0,
+        })
+    }
+
+    fn native_font(&self, font: u16) -> bool {
+        font == 1
+    }
+}
+
+#[test]
+fn xdv_success_mixes_classic_tfm_and_native_opentype_fonts() {
+    let bytes = job_as(
+        DviFormat::Xdv,
+        vec![page(vec![natural_hbox(vec![
+            glyph(0, 72, 100),
+            glyph(1, 72, 100),
+        ])])],
+        &MixedFonts,
+    );
+    let decoded = codes(&bytes);
+    assert!(decoded
+        .iter()
+        .any(|op| matches!(op, Op::FntDef { id: 0, name } if name == "cmr10")));
+    assert!(decoded
+        .iter()
+        .any(|op| matches!(op, Op::NativeFntDef { id: 1, name, .. } if name == "OpenType")));
+    assert!(decoded.iter().any(|op| matches!(op, Op::Set { ch: 72, .. })));
+    assert!(decoded.iter().any(|op| matches!(
+        op,
+        Op::SetGlyphs { glyphs, .. } if glyphs == &[(0, 0, 72)]
+    )));
+}
+
+#[test]
+fn xdv_success_letterspaced_tfm_stays_classic() {
+    // Letterspacing must not turn a TFM font into an XDV native font: the
+    // glyphs remain classic `set_char`s with the shift/delta movements.
+    let pages: Vec<Node> = vec![Node::VList(page(vec![natural_hbox(vec![
+        glyph(0, 65, 110),
+        glyph(0, 66, 110),
+    ])]))];
+    let counts = vec![COUNTS];
+    let bytes = write_as(DviFormat::Xdv, &pages, &SpacedFonts, b"prelum test", &counts);
+    let ops = codes(&bytes);
+    assert_eq!(right_steps(&ops), vec![5, 10]);
+    assert_eq!(
+        ops.iter().filter(|op| matches!(op, Op::Set { .. })).count(),
+        2
+    );
+    assert!(!ops
+        .iter()
+        .any(|op| matches!(op, Op::NativeFntDef { .. } | Op::SetGlyphs { .. })));
+}
+
+#[test]
+fn double_runs_are_byte_identical_in_dvi_and_xdv() {
+    use prelum_box::DirKind;
+
+    fn pages(native: bool) -> Vec<VList> {
+        let inner = natural_hbox(vec![
+            glyph(0, 65, 100),
+            Node::kern(30),
+            Node::glue(Glue::new(45, 10, 5)),
+            Node::special(b"color push rgb 1 0 0".to_vec()),
+            Node::rule(120, 40, 0),
+            Node::leaders(
+                LeaderKind::Expanded,
+                Glue::new(300, 0, 0),
+                Node::rule(100, 40, 0),
+            ),
+            Node::Dir(DirKind::BeginR),
+            glyph(1, 66, 80),
+            Node::Dir(DirKind::EndR),
+            Node::special(b"color pop".to_vec()),
+        ]);
+        let mut list = vec![inner];
+        if native {
+            list.push(Node::word(
+                1,
+                vec![u32::from('f'), u32::from('i')],
+                vec![
+                    ShapedGlyph {
+                        glyph: 0x1234,
+                        advance: 100,
+                        x_offset: 5,
+                        y_offset: -3,
+                        ..ShapedGlyph::default()
+                    },
+                    ShapedGlyph {
+                        glyph: 0x5678,
+                        advance: 90,
+                        ..ShapedGlyph::default()
+                    },
+                ],
+                Dimensions::new(190, 10, 2),
+                false,
+            ));
+        }
+        let nested = hbox(list, Dimensions::new(600, 100, 20));
+        vec![
+            page(vec![natural_hbox(vec![
+                nested,
+                Node::kern(10),
+                Node::rule(200, 60, 10),
+            ])]),
+            page(vec![hbox(
+                vec![
+                    Node::VList(VList::packed(
+                        vec![
+                            Node::rule(50, 20, 0),
+                            Node::kern(15),
+                            Node::rule(25, 10, 5),
+                        ],
+                        Target::Natural,
+                        MAX_DIMEN,
+                    )),
+                    Node::special(b"pdf:dict /a 1 def".to_vec()),
+                    glyph(0, 67, 100),
+                ],
+                Dimensions::new(300, 40, 10),
+            )]),
+        ]
+    }
+
+    for (format, native) in [(DviFormat::Dvi, false), (DviFormat::Xdv, true)] {
+        let first = job_as(format, pages(native), &MixedFonts);
+        let second = job_as(format, pages(native), &MixedFonts);
+        assert!(!first.is_empty(), "{format:?} wrote bytes");
+        assert_eq!(first, second, "{format:?} output is deterministic");
+    }
 }

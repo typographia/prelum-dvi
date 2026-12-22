@@ -635,3 +635,30 @@ fn a_written_page_reads_back() {
         ]
     );
 }
+
+#[test]
+fn rule_success_an_xdv_with_classic_tfm_font_reads() {
+    // XDV writes TFM fonts as ordinary fnt_def/set_char (only native
+    // OpenType fonts use define_native_font), so the DVI reader accepts that
+    // page shape under the XDV preamble id 7 as well.
+    let mut preamble = pre("xdv");
+    preamble[1] = 7;
+    let bytes = file(&[
+        preamble,
+        bop([0; 10]),
+        fnt_def(0, "cmr10"),
+        fnt(0),
+        set(b'H'),
+        eop(),
+        post(),
+    ]);
+    assert_eq!(
+        items(&bytes),
+        vec![Item::Glyph {
+            font: 0,
+            ch: u32::from(b'H'),
+            h: 0,
+            v: 0
+        }]
+    );
+}

@@ -64,6 +64,15 @@ pub struct FontDef {
 pub trait FontTable {
     /// The definition of a font id, or None when it has no metrics.
     fn def(&self, font: u16) -> Option<FontDef>;
+
+    /// Whether this font is a XeTeX native (OpenType) font in XDV.
+    ///
+    /// XDV carries both ordinary DVI `fnt_def`/`set_char` for TFM fonts and
+    /// `define_native_font`/`set_glyphs` for native fonts (xetex.web:13890).
+    /// The default is a TFM font; OpenType fonts override this to true.
+    fn native_font(&self, _font: u16) -> bool {
+        false
+    }
 }
 
 /// The DVI preamble's units: 25400000 / 473628672 = 1/65536 pt, so one DVI
@@ -71,6 +80,31 @@ pub trait FontTable {
 const NUM: i32 = 25_400_000;
 const DEN: i32 = 473_628_672;
 const MAG: i32 = 1000;
+
+/// The shipout parameters a DVI-family file records or applies to its pages.
+///
+/// TeX takes `\mag` into the preamble/postamble and offsets every page by
+/// `\hoffset`/`\voffset` (tex.web:12289, 12737).  The defaults reproduce the
+/// historical writer behaviour for callers that do not have eqtb at hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DviParameters {
+    /// The DVI magnification (`\mag`), normally 1000.
+    pub mag: i32,
+    /// The horizontal page origin (`\hoffset`), in scaled points.
+    pub h_offset: Scaled,
+    /// The vertical page origin (`\voffset`), in scaled points.
+    pub v_offset: Scaled,
+}
+
+impl Default for DviParameters {
+    fn default() -> Self {
+        Self {
+            mag: MAG,
+            h_offset: 0,
+            v_offset: 0,
+        }
+    }
+}
 
 /// Opcodes (tex.web:11800 and the sections that follow).
 const SET1: u8 = 128;
@@ -184,14 +218,27 @@ pub fn write_as(
     comment: &[u8],
     counts: &[[i32; 10]],
 ) -> Vec<u8> {
-    let mut w = Writer::new(fonts, format);
-    w.preamble(comment);
-    let zero = [0i32; 10];
-    for (index, page) in pages.iter().enumerate() {
-        w.page(page, counts.get(index).unwrap_or(&zero));
-    }
-    w.postamble();
-    w.out
+    write_as_with_parameters(
+        format,
+        pages,
+        fonts,
+        comment,
+        counts,
+        DviParameters::default(),
+    )
+}
+
+/// The same as [`write_as`], with explicit `\mag`/`\hoffset`/`\voffset`.
+#[must_use]
+pub fn write_as_with_parameters(
+    format: DviFormat,
+    pages: &[Node],
+    fonts: &dyn FontTable,
+    comment: &[u8],
+    counts: &[[i32; 10]],
+    parameters: DviParameters,
+) -> Vec<u8> {
+    write_as_with_problems_and_parameters(format, pages, fonts, comment, counts, parameters).0
 }
 
 /// The same as [`write_as`], with the unmatched direction-directive counts
@@ -204,7 +251,27 @@ pub fn write_as_with_problems(
     comment: &[u8],
     counts: &[[i32; 10]],
 ) -> (Vec<u8>, prelum_box::direction::LrProblems) {
-    let mut w = Writer::new(fonts, format);
+    write_as_with_problems_and_parameters(
+        format,
+        pages,
+        fonts,
+        comment,
+        counts,
+        DviParameters::default(),
+    )
+}
+
+/// The same as [`write_as_with_problems`], with explicit shipout parameters.
+#[must_use]
+pub fn write_as_with_problems_and_parameters(
+    format: DviFormat,
+    pages: &[Node],
+    fonts: &dyn FontTable,
+    comment: &[u8],
+    counts: &[[i32; 10]],
+    parameters: DviParameters,
+) -> (Vec<u8>, prelum_box::direction::LrProblems) {
+    let mut w = Writer::new(fonts, format, parameters);
     w.preamble(comment);
     let zero = [0i32; 10];
     for (index, page) in pages.iter().enumerate() {
@@ -231,6 +298,8 @@ struct Writer<'a> {
     fonts: &'a dyn FontTable,
     /// Which DVI-family format is being written.
     format: DviFormat,
+    /// Magnification and page origin offsets applied at shipout.
+    parameters: DviParameters,
     /// Which font number each font id got, in order of first use.  DVI's
     /// fnt_def1 has one byte and XDV's native definition four, but both are
     /// read from this one table, so a file with more than 256 fonts numbers
@@ -273,11 +342,12 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(fonts: &'a dyn FontTable, format: DviFormat) -> Writer<'a> {
+    fn new(fonts: &'a dyn FontTable, format: DviFormat, parameters: DviParameters) -> Writer<'a> {
         Writer {
             out: Vec::new(),
             fonts,
             format,
+            parameters,
             numbers: Vec::new(),
             current: None,
             cur_h: 0,
@@ -308,7 +378,7 @@ impl<'a> Writer<'a> {
         });
         self.four(NUM);
         self.four(DEN);
-        self.four(MAG);
+        self.four(self.parameters.mag);
         self.byte(u8::try_from(comment.len()).unwrap_or(255));
         self.bytes(&comment[..comment.len().min(255)]);
     }
@@ -335,20 +405,23 @@ impl<'a> Writer<'a> {
         self.last_bop = at;
         self.page_count += 1;
 
-        self.max_v = self.max_v.max(dims.height.saturating_add(dims.depth));
-        self.max_h = self.max_h.max(dims.width);
-
         // `@<Initialize variables as |ship_out| begins@>` (tex.web:12289):
         // the reader starts at the origin and the nesting at -1, so the
         // page's own box is level zero and writes no push.
         self.dvi_h = 0;
         self.dvi_v = 0;
-        self.cur_h = 0;
+        self.cur_h = self.parameters.h_offset;
         self.cur_s = -1;
         self.current = None;
         // `cur_v:=height(p)+v_offset` (tex.web:12737); vlist_out takes the
         // height off again to reach the top edge, hlist_out uses it as is.
-        self.cur_v = dims.height;
+        self.cur_v = dims.height.saturating_add(self.parameters.v_offset);
+        self.max_v = self
+            .max_v
+            .max(self.cur_v.saturating_add(dims.depth));
+        self.max_h = self
+            .max_h
+            .max(self.cur_h.saturating_add(dims.width));
         if vertical {
             self.vlist_out(list, setting, dims);
         } else {
@@ -364,7 +437,7 @@ impl<'a> Writer<'a> {
         self.four(self.last_bop);
         self.four(NUM);
         self.four(DEN);
-        self.four(MAG);
+        self.four(self.parameters.mag);
         self.four(self.max_v);
         self.four(self.max_h);
         // The stack depth and the page count are two-byte values (tex.web:12720).
@@ -663,6 +736,7 @@ impl<'a> Writer<'a> {
     /// (pdftex.web:17724-17793 emits the same packet through a virtual
     /// font).
     fn glyph_in_hlist(&mut self, font: u16, ch: u32, width: Scaled) {
+        let native = self.is_native(font);
         if let Some((shift, delta)) = self.letterspace_of(font) {
             let box_x = self.cur_h;
             let original = width.saturating_sub(delta);
@@ -670,16 +744,21 @@ impl<'a> Writer<'a> {
             self.synch_h();
             self.synch_v();
             self.select(font);
-            self.character(ch, original);
+            self.character(ch, original, native);
             self.dvi_h = self.cur_h;
             self.cur_h = box_x.saturating_add(width);
         } else {
             self.synch_h();
             self.synch_v();
             self.select(font);
-            self.character(ch, width);
+            self.character(ch, width, native);
             self.dvi_h = self.cur_h;
         }
+    }
+
+    /// Whether the current format and font want XDV's native opcodes.
+    fn is_native(&self, font: u16) -> bool {
+        self.format == DviFormat::Xdv && self.fonts.native_font(font)
     }
 
     /// The letterspace `(shift, delta)` of a source font, cached per id.
@@ -688,7 +767,7 @@ impl<'a> Writer<'a> {
         if self.spacing.len() <= at {
             self.spacing.resize(at + 1, None);
         }
-        let slot = if let Some(slot) = self.spacing[at] {
+        if let Some(slot) = self.spacing[at] {
             slot
         } else {
             let value = self.fonts.def(font).and_then(|def| {
@@ -697,8 +776,7 @@ impl<'a> Writer<'a> {
             });
             self.spacing[at] = Some(value);
             value
-        };
-        slot
+        }
     }
 
     /// `@<Output a rule in an hlist@>` (tex.web:12421).
@@ -1120,24 +1198,19 @@ impl<'a> Writer<'a> {
     /// (xetex.web:13897) carries a 16-bit glyph id that 'set1' cannot.  A run
     /// of one glyph is what a 'Glyph' node is; XeTeX writes the same command
     /// for a 'glyph_node' (xetex.web:30245-30253).
-    fn character(&mut self, ch: u32, width: Scaled) {
-        match self.format {
-            DviFormat::Dvi => {
-                if ch < 128 {
-                    self.byte(ch as u8);
-                } else {
-                    self.byte(SET1);
-                    self.byte((ch & 0xff) as u8);
-                }
-            }
-            DviFormat::Xdv => {
-                self.byte(SET_GLYPHS);
-                self.four(width);
-                self.two_unsigned(1);
-                self.four(0); // x-offset, a 16.16 fixed point
-                self.four(0); // y-offset
-                self.bytes(&((ch as u16).to_be_bytes()));
-            }
+    fn character(&mut self, ch: u32, width: Scaled, native: bool) {
+        if native {
+            self.byte(SET_GLYPHS);
+            self.four(width);
+            self.two_unsigned(1);
+            self.four(0); // x-offset, a 16.16 fixed point
+            self.four(0); // y-offset
+            self.bytes(&((ch as u16).to_be_bytes()));
+        } else if ch < 128 {
+            self.byte(ch as u8);
+        } else {
+            self.byte(SET1);
+            self.byte((ch & 0xff) as u8);
         }
         self.cur_h = self.cur_h.saturating_add(width);
     }
@@ -1228,32 +1301,30 @@ impl<'a> Writer<'a> {
         let Some(def) = self.fonts.def(font) else {
             return;
         };
-        match self.format {
-            DviFormat::Dvi => {
-                let width = operand_width(n);
-                self.byte(FNT_DEF1 + width - 1);
-                self.write_operand(n, width);
-                self.four(def.checksum as i32);
-                self.four(def.scale);
-                self.four(def.design);
-                self.byte(u8::try_from(def.area.len()).unwrap_or(0));
-                self.byte(u8::try_from(def.name.len()).unwrap_or(0));
-                self.bytes(&def.area);
-                self.bytes(&def.name);
-            }
-            DviFormat::Xdv => {
-                self.byte(DEFINE_NATIVE_FONT);
-                self.four(n as i32);
-                self.four(def.scale);
-                // No vertical, colour, extend, slant or embolden: a prelum
-                // glyph is a plain glyph of the font at its stated size.
-                self.two_unsigned(0);
-                let length = def.name.len().min(255);
-                self.byte(length as u8);
-                self.bytes(&def.name[..length]);
-                // Face zero of the file; a collection would need an index.
-                self.four(0);
-            }
+        let native = self.format == DviFormat::Xdv && self.fonts.native_font(font);
+        if native {
+            self.byte(DEFINE_NATIVE_FONT);
+            self.four(n as i32);
+            self.four(def.scale);
+            // No vertical, colour, extend, slant or embolden: a prelum
+            // glyph is a plain glyph of the font at its stated size.
+            self.two_unsigned(0);
+            let length = def.name.len().min(255);
+            self.byte(length as u8);
+            self.bytes(&def.name[..length]);
+            // Face zero of the file; a collection would need an index.
+            self.four(0);
+        } else {
+            let width = operand_width(n);
+            self.byte(FNT_DEF1 + width - 1);
+            self.write_operand(n, width);
+            self.four(def.checksum as i32);
+            self.four(def.scale);
+            self.four(def.design);
+            self.byte(u8::try_from(def.area.len()).unwrap_or(0));
+            self.byte(u8::try_from(def.name.len()).unwrap_or(0));
+            self.bytes(&def.area);
+            self.bytes(&def.name);
         }
     }
 
