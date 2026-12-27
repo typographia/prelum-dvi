@@ -868,10 +868,19 @@ impl<'a> Writer<'a> {
         let edge = self.cur_h.saturating_add(space);
         let mut lx = 0;
         match l.kind {
-            LeaderKind::Normal | LeaderKind::Global => {
+            LeaderKind::Normal => {
                 let save = self.cur_h;
                 let copies = self.cur_h.saturating_sub(left_edge) / step;
                 self.cur_h = left_edge.saturating_add(step.saturating_mul(copies));
+                if self.cur_h < save {
+                    self.cur_h = self.cur_h.saturating_add(step);
+                }
+            }
+            LeaderKind::Global => {
+                let save = self.cur_h;
+                let anchor = self.parameters.h_offset;
+                let copies = self.cur_h.saturating_sub(anchor) / step;
+                self.cur_h = anchor.saturating_add(step.saturating_mul(copies));
                 if self.cur_h < save {
                     self.cur_h = self.cur_h.saturating_add(step);
                 }
@@ -938,10 +947,19 @@ impl<'a> Writer<'a> {
         let edge = self.cur_v.saturating_add(space);
         let mut lx = 0;
         match l.kind {
-            LeaderKind::Normal | LeaderKind::Global => {
+            LeaderKind::Normal => {
                 let save = self.cur_v;
                 let copies = self.cur_v.saturating_sub(top_edge) / step;
                 self.cur_v = top_edge.saturating_add(step.saturating_mul(copies));
+                if self.cur_v < save {
+                    self.cur_v = self.cur_v.saturating_add(step);
+                }
+            }
+            LeaderKind::Global => {
+                let save = self.cur_v;
+                let anchor = self.parameters.v_offset;
+                let copies = self.cur_v.saturating_sub(anchor) / step;
+                self.cur_v = anchor.saturating_add(step.saturating_mul(copies));
                 if self.cur_v < save {
                     self.cur_v = self.cur_v.saturating_add(step);
                 }

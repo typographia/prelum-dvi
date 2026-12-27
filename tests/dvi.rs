@@ -1922,3 +1922,28 @@ fn xdv_internal_image_becomes_a_pdf_image_special() {
         "DVI drops an image it has no opcode for"
     );
 }
+
+#[test]
+fn rule_success_gleaders_align_to_the_shipped_box_origin() {
+    // Both boxes start 1pt inside the page, but the gleaders of the nested
+    // one are aligned to the page origin instead of the nested box's edge.
+    let pattern = natural_hbox(vec![Node::rule(3 * 65_536, 100, 0)]);
+    let page_for = |kind| {
+        let leaders = Node::leaders(kind, Glue::new(10 * 65_536, 0, 0), pattern.clone());
+        let nested = natural_hbox(vec![leaders]);
+        job(vec![page(vec![natural_hbox(vec![
+            Node::Kern(65_536),
+            nested,
+        ])])])
+    };
+    let normal_ops = codes(&page_for(LeaderKind::Normal));
+    let global_ops = codes(&page_for(LeaderKind::Global));
+    let drawn = |ops: &[Op]| {
+        ops.iter()
+            .filter(|op| matches!(op, Op::SetRule { .. }))
+            .count()
+    };
+    assert_eq!(drawn(&normal_ops), 3, "leaders fill from the nested box edge");
+    assert_eq!(drawn(&global_ops), 2, "gleaders align with the page origin");
+    assert_eq!(right_steps(&global_ops), vec![3 * 65_536, 3 * 65_536]);
+}
