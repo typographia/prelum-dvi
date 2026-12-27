@@ -504,7 +504,11 @@ impl<'a> Writer<'a> {
                 }
                 Node::Rule(r) => {
                     let rule = prelum_box::resolve_rule(r.dims, dims);
-                    self.rule_in_hlist(rule, base_line);
+                    if r.empty {
+                        self.cur_h = self.cur_h.saturating_add(rule.width);
+                    } else {
+                        self.rule_in_hlist(rule, base_line);
+                    }
                 }
                 Node::Special(s) => self.special(&s.text),
                 Node::Leaders(l) => {
@@ -564,7 +568,11 @@ impl<'a> Writer<'a> {
                 }
                 Node::Rule(r) => {
                     let rule = prelum_box::resolve_rule(r.dims, dims);
-                    self.rule_in_hlist(rule, base_line);
+                    if r.empty {
+                        self.cur_h = self.cur_h.saturating_add(rule.width);
+                    } else {
+                        self.rule_in_hlist(rule, base_line);
+                    }
                 }
                 Node::Glue(g) => {
                     self.cur_h = self.cur_h.saturating_add(setting.advance(*g, &mut running));
@@ -630,7 +638,13 @@ impl<'a> Writer<'a> {
                     } else {
                         r.dims.width
                     };
-                    self.rule_in_vlist(Dimensions::new(width, r.dims.height, r.dims.depth));
+                    if r.empty {
+                        self.cur_v = self
+                            .cur_v
+                            .saturating_add(r.dims.height.saturating_add(r.dims.depth));
+                    } else {
+                        self.rule_in_vlist(Dimensions::new(width, r.dims.height, r.dims.depth));
+                    }
                 }
                 Node::Glue(g) => {
                     self.cur_v = self.cur_v.saturating_add(setting.advance(*g, &mut running));
@@ -828,7 +842,7 @@ impl<'a> Writer<'a> {
             // copies (tex.web:12464).
             let rule = prelum_box::resolve_rule(r.dims, dims);
             let thickness = rule.height.saturating_add(rule.depth);
-            if thickness > 0 && room > 0 {
+            if !r.empty && thickness > 0 && room > 0 {
                 self.synch_h();
                 self.cur_v = base_line.saturating_add(rule.depth);
                 self.synch_v();
@@ -854,7 +868,7 @@ impl<'a> Writer<'a> {
         let edge = self.cur_h.saturating_add(space);
         let mut lx = 0;
         match l.kind {
-            LeaderKind::Normal => {
+            LeaderKind::Normal | LeaderKind::Global => {
                 let save = self.cur_h;
                 let copies = self.cur_h.saturating_sub(left_edge) / step;
                 self.cur_h = left_edge.saturating_add(step.saturating_mul(copies));
@@ -905,7 +919,7 @@ impl<'a> Writer<'a> {
                 r.dims.width
             };
             self.cur_v = self.cur_v.saturating_add(room);
-            if room > 0 && width > 0 {
+            if !r.empty && room > 0 && width > 0 {
                 self.synch_h();
                 self.synch_v();
                 self.byte(PUT_RULE);
@@ -924,7 +938,7 @@ impl<'a> Writer<'a> {
         let edge = self.cur_v.saturating_add(space);
         let mut lx = 0;
         match l.kind {
-            LeaderKind::Normal => {
+            LeaderKind::Normal | LeaderKind::Global => {
                 let save = self.cur_v;
                 let copies = self.cur_v.saturating_sub(top_edge) / step;
                 self.cur_v = top_edge.saturating_add(step.saturating_mul(copies));
